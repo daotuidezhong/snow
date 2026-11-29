@@ -872,7 +872,7 @@ impl Snow {
                 for pile in &mut self.piles {
                     if let Some(top) = pile.surface(p.x) {
                         if prev_y < top && p.y >= top && !pile.is_full_at(p.x) {
-                            pile.deposit(p.x, std::f32::consts::PI * p.r * p.r * p.alpha.min(1.0));
+                            pile.deposit_clump(p.x, std::f32::consts::PI * p.r * p.r * p.alpha.min(1.0));
                             gone = true;
                             break;
                         }
@@ -971,6 +971,9 @@ mod tests {
     fn snow_builds_up_gradually_and_windows_shelter_whats_below() {
         let w = Weather { wind: Wind::Calm, ..Weather::default() };
         let mut s = Snow::new(1000.0, 800.0, 1.0, w, 5);
+        // Just the snow: no plow pushing it around, no penguins building with it.
+        s.visitors.penguins_on = false;
+        s.visitors.plows_on = false;
         let ledges = [
             // A window whose top edge is at y=300, spanning the left half.
             Ledge { id: 1, x0: 0.0, x1: 500.0, y: 300.0, visible: vec![(0.0, 500.0)], max_h: 12.0 },

@@ -173,16 +173,26 @@ impl Pile {
     /// small neighbourhood (light fresh snow doesn't stack in a spike), so the
     /// surface rises as an even layer. Overflow is sorted out by `relax`.
     pub fn deposit(&mut self, x: f32, area: f32) {
+        self.deposit_spread(x, area, SPREAD, true);
+    }
+
+    /// A clump of snow landing: it bursts and spreads wider than a single flake,
+    /// and lands where it lands (no wind-ripple preference).
+    pub fn deposit_clump(&mut self, x: f32, area: f32) {
+        self.deposit_spread(x, area, SPREAD * 2.5, false);
+    }
+
+    fn deposit_spread(&mut self, x: f32, area: f32, sigma: f32, ripples: bool) {
         let Some(i) = self.cell_at(x) else { return };
         let n = self.h.len() as isize;
-        let r = (SPREAD * 3.0) as isize;
+        let r = (sigma * 3.0) as isize;
         let lo = (i as isize - r).max(0);
         let hi = (i as isize + r).min(n - 1);
-        let w = |j: isize| (-((j - i as isize) as f32).powi(2) / (2.0 * SPREAD * SPREAD)).exp();
+        let w = |j: isize| (-((j - i as isize) as f32).powi(2) / (2.0 * sigma * sigma)).exp();
         let total: f32 = (lo..=hi).map(w).sum();
         // Wind ripples: some spots catch more snow than others, so the layer grows
         // as rolling dunes in stable places rather than as an even strip.
-        let dh = area / self.cell / total * self.dune(i);
+        let dh = area / self.cell / total * if ripples { self.dune(i) } else { 1.0 };
         for j in lo..=hi {
             self.h[j as usize] += dh * w(j);
         }

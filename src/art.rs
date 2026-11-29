@@ -7,7 +7,7 @@ use crate::snow::Rng;
 /// Side of one atlas cell in pixels.
 pub const CELL: u32 = 128;
 pub const COLS: u32 = 8;
-pub const ROWS: u32 = 5;
+pub const ROWS: u32 = 6;
 pub const WIDTH: u32 = CELL * COLS;
 pub const HEIGHT: u32 = CELL * ROWS;
 
@@ -35,11 +35,21 @@ pub mod sprite {
     /// Snowplow body facing right (wheels drawn separately so they can turn).
     pub const PLOW: u16 = 36;
     pub const WHEEL: u16 = 37;
+    /// A shaded ball of packed snow (snowman parts).
+    pub const SNOWBALL: u16 = 38;
+    /// Carrot nose, pointing right.
+    pub const CARROT: u16 = 39;
+    /// Top hat.
+    pub const HAT: u16 = 40;
+    /// A twig arm, from lower left to upper right.
+    pub const ARM: u16 = 41;
+    /// Striped parachute canopy with its lines meeting at the bottom centre.
+    pub const PARACHUTE: u16 = 42;
 }
 
 /// Cells that are intentionally left empty.
 #[cfg(test)]
-pub const UNUSED: [u16; 2] = [38, 39];
+pub const UNUSED: [u16; 5] = [43, 44, 45, 46, 47];
 
 /// For each sprite: the fraction of the cell's half-width that the visible
 /// "body" fills. Quads are sized so the body matches the flake radius.
@@ -54,7 +64,7 @@ pub fn body_fraction(id: u16) -> f32 {
         6 | 7 => 0.62,
         8..=15 => 0.88,
         // Characters and vehicles: callers give the quad's half-size directly.
-        32..=39 => 1.0,
+        32..=47 => 1.0,
         _ => 0.62,
     }
 }
@@ -370,6 +380,35 @@ fn fill(c: &mut Canvas, rgb: [f32; 3], inside: impl Fn(f32, f32) -> bool) {
     }
 }
 
+/// Like `fill`, but the colour may vary over the shape (gradients, shading).
+fn fill_shade(c: &mut Canvas, rgb: impl Fn(f32, f32) -> [f32; 3], inside: impl Fn(f32, f32) -> bool) {
+    for y in 0..CELL as usize {
+        for x in 0..CELL as usize {
+            let mut hit = 0;
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    if inside(x as f32 + (sx as f32 + 0.5) / 4.0, y as f32 + (sy as f32 + 0.5) / 4.0) {
+                        hit += 1;
+                    }
+                }
+            }
+            if hit > 0 {
+                c.over(x, y, rgb(x as f32 + 0.5, y as f32 + 0.5), hit as f32 / 16.0);
+            }
+        }
+    }
+}
+
+fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let t = t.clamp(0.0, 1.0);
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+}
+
+/// A straight stroke of width `w` from (ax, ay) to (bx, by).
+fn line(ax: f32, ay: f32, bx: f32, by: f32, w: f32) -> impl Fn(f32, f32) -> bool {
+    move |x, y| seg_dist(x, y, ax, ay, bx, by) <= w * 0.5
+}
+
 fn ellipse(cx: f32, cy: f32, rx: f32, ry: f32, rot: f32) -> impl Fn(f32, f32) -> bool {
     let (s, co) = rot.sin_cos();
     move |x, y| {
@@ -441,47 +480,148 @@ fn scarf(c: &mut Canvas) {
     fill(c, [0.78, 0.78, 0.78], rrect(40.0, 56.0, 88.0, 57.5, 0.0));
 }
 
-/// A small municipal snowplow facing right, without wheels.
+/// A compact snowplow facing right, without wheels (drawn separately so they
+/// can turn). Anchors used by the simulation: wheel centres (38, 98) and
+/// (86, 98) with radius 14, ground at y = 112, blade tip at x = 124, beacons
+/// at (35, 30) and (51, 30), exhaust at (24, 13).
 fn plow(c: &mut Canvas) {
-    let body = [0.83, 0.2, 0.16];
-    let dark = [0.17, 0.18, 0.21];
-    let steel = [0.74, 0.77, 0.82];
-    let glass = [0.62, 0.8, 0.94];
-    // Exhaust pipe behind the cab and the beacon's base on the roof.
-    fill(c, dark, rrect(25.0, 22.0, 31.0, 44.0, 2.0));
-    fill(c, dark, rrect(43.0, 33.0, 53.0, 40.0, 2.0));
-    // Chassis with wheel arches cut by the wheels drawn on top later.
-    fill(c, dark, rrect(16.0, 78.0, 100.0, 95.0, 4.0));
-    // Cab and hood.
-    fill(c, body, rrect(20.0, 39.0, 70.0, 84.0, 7.0));
-    fill(c, body, rrect(64.0, 57.0, 100.0, 86.0, 6.0));
-    // Window and a white stripe along the side.
-    fill(c, glass, rrect(29.0, 46.0, 62.0, 64.0, 4.0));
-    fill(c, [1.0, 0.98, 0.94], rrect(20.0, 70.0, 100.0, 74.0, 0.0));
-    // Headlight.
-    fill(c, [1.0, 0.94, 0.7], ellipse(97.0, 63.0, 3.0, 3.6, 0.0));
-    // Push arms and the curved blade.
-    fill(c, dark, rrect(96.0, 79.0, 108.0, 87.0, 2.0));
-    fill(c, steel, poly(&[(104.0, 58.0), (113.0, 56.0), (124.0, 70.0), (124.0, 106.0), (108.0, 106.0), (102.0, 92.0)]));
-    fill(c, [0.55, 0.58, 0.64], poly(&[(108.0, 100.0), (124.0, 100.0), (124.0, 106.0), (108.0, 106.0)]));
+    let red_top = [0.95, 0.33, 0.26];
+    let red_bot = [0.66, 0.12, 0.1];
+    let dark = [0.15, 0.16, 0.19];
+    let trim = [0.98, 0.97, 0.93];
+    let body = move |_x: f32, y: f32| mix(red_top, red_bot, (y - 36.0) / 50.0);
+    // Exhaust stack (chrome) and its cap.
+    fill_shade(c, |x, _| mix([0.92, 0.93, 0.95], [0.5, 0.52, 0.56], (x - 22.0) / 5.0), rrect(22.0, 14.0, 27.0, 42.0, 1.5));
+    fill(c, dark, rrect(21.0, 12.0, 28.0, 15.0, 1.0));
+    // Roof light bar.
+    fill(c, dark, rrect(30.0, 32.0, 56.0, 36.5, 1.5));
+    // Chassis rail and mud flap.
+    fill(c, dark, rrect(14.0, 79.0, 102.0, 95.0, 3.0));
+    fill(c, [0.28, 0.29, 0.33], rrect(14.0, 79.0, 102.0, 81.0, 1.0));
+    fill(c, [0.08, 0.08, 0.1], rrect(17.0, 90.0, 21.0, 107.0, 1.0));
+    // Cab and hood with vertical shading.
+    fill_shade(c, body, rrect(18.0, 36.0, 68.0, 84.0, 6.0));
+    fill_shade(c, body, rrect(62.0, 55.0, 101.0, 86.0, 5.0));
+    // Highlight along the hood's top edge and the cab roof.
+    fill(c, [1.0, 0.55, 0.48], rrect(64.0, 56.0, 99.0, 58.0, 1.0));
+    fill(c, [1.0, 0.55, 0.48], rrect(22.0, 37.0, 64.0, 39.0, 1.0));
+    // Window with a sky gradient and a reflection streak.
+    fill_shade(c, |x, y| mix([0.78, 0.9, 0.99], [0.36, 0.55, 0.74], ((y - 43.0) / 19.0 + (x - 26.0) / 60.0) * 0.8), rrect(26.0, 43.0, 61.0, 62.0, 3.0));
+    fill(c, [0.95, 0.98, 1.0], poly(&[(44.0, 43.0), (50.0, 43.0), (40.0, 62.0), (34.0, 62.0)]));
+    fill(c, dark, rrect(26.0, 43.0, 61.0, 44.2, 0.0));
+    // Door seam and handle.
+    fill(c, [0.45, 0.08, 0.07], line(61.5, 64.0, 61.5, 83.0, 1.0));
+    fill(c, [0.45, 0.08, 0.07], line(24.0, 64.0, 24.0, 83.0, 1.0));
+    fill(c, [0.85, 0.86, 0.88], rrect(51.0, 66.5, 57.0, 68.5, 1.0));
+    // White stripe with an amber pin-stripe under it.
+    fill(c, trim, rrect(18.0, 71.0, 101.0, 74.5, 0.0));
+    fill(c, [0.98, 0.66, 0.12], rrect(18.0, 75.5, 101.0, 76.6, 0.0));
+    // Side mirror.
+    fill(c, dark, line(66.0, 47.0, 72.0, 45.0, 1.6));
+    fill(c, dark, rrect(70.0, 40.0, 75.0, 50.0, 1.5));
+    // Grille with chrome slats, headlight and bumper.
+    fill(c, dark, rrect(96.0, 62.0, 101.0, 81.0, 1.0));
+    for k in 0..4 {
+        let y = 64.5 + k as f32 * 4.5;
+        fill(c, [0.78, 0.8, 0.84], rrect(96.5, y, 100.5, y + 1.2, 0.0));
+    }
+    fill(c, [1.0, 0.96, 0.72], rrect(94.0, 57.5, 100.5, 62.0, 1.5));
+    fill_shade(c, |_, y| mix([0.9, 0.92, 0.95], [0.45, 0.47, 0.52], (y - 82.0) / 6.0), rrect(97.0, 82.0, 104.0, 88.0, 1.5));
+    // Wheel arches.
+    fill(c, [0.09, 0.09, 0.11], ellipse(38.0, 97.0, 17.0, 17.0, 0.0));
+    fill(c, [0.09, 0.09, 0.11], ellipse(86.0, 97.0, 17.0, 17.0, 0.0));
+    // Hydraulic arm with a chrome piston.
+    fill(c, dark, rrect(99.0, 76.0, 111.0, 84.0, 2.0));
+    fill(c, [0.86, 0.88, 0.92], rrect(101.0, 78.6, 110.0, 80.4, 0.5));
+    // Curved blade: yellow face shaded top to bottom, darker steel cutting edge.
+    fill_shade(
+        c,
+        |x, y| mix([1.0, 0.85, 0.3], [0.86, 0.55, 0.06], (y - 56.0) / 48.0 + (x - 104.0) / 80.0),
+        poly(&[(104.0, 58.0), (113.0, 55.0), (124.0, 68.0), (124.0, 101.0), (108.0, 101.0), (102.0, 90.0)]),
+    );
+    fill(c, [1.0, 0.95, 0.65], line(104.5, 58.0, 113.0, 55.5, 1.5));
+    fill(c, [1.0, 0.95, 0.65], line(113.0, 55.5, 123.5, 68.0, 1.2));
+    fill(c, [0.42, 0.44, 0.49], rrect(107.0, 100.0, 125.0, 106.0, 1.0));
 }
 
-/// A tyre with a hub and lugs; the lugs show it turning.
+/// A tyre with sidewall shading, a spoked rim and lugs that show it turning.
 fn wheel(c: &mut Canvas) {
-    fill(c, [0.12, 0.12, 0.14], ellipse(64.0, 64.0, 58.0, 58.0, 0.0));
-    fill(c, [0.66, 0.68, 0.72], ellipse(64.0, 64.0, 28.0, 28.0, 0.0));
-    fill(c, [0.4, 0.42, 0.46], ellipse(64.0, 64.0, 10.0, 10.0, 0.0));
-    for k in 0..5 {
-        let a = k as f32 * std::f32::consts::TAU / 5.0;
-        let (x, y) = (64.0 + a.cos() * 19.0, 64.0 + a.sin() * 19.0);
-        fill(c, [0.3, 0.31, 0.35], ellipse(x, y, 4.0, 4.0, 0.0));
+    fill_shade(c, |x, y| mix([0.24, 0.24, 0.27], [0.07, 0.07, 0.08], ((x - 64.0) + (y - 64.0)) / 160.0 + 0.5), ellipse(64.0, 64.0, 58.0, 58.0, 0.0));
+    for k in 0..14 {
+        let a = k as f32 * std::f32::consts::TAU / 14.0;
+        let (x, y) = (64.0 + a.cos() * 53.0, 64.0 + a.sin() * 53.0);
+        fill(c, [0.05, 0.05, 0.06], ellipse(x, y, 3.0, 6.0, a));
     }
-    // Tread blocks around the rim.
-    for k in 0..12 {
-        let a = k as f32 * std::f32::consts::TAU / 12.0;
-        let (x, y) = (64.0 + a.cos() * 52.0, 64.0 + a.sin() * 52.0);
-        fill(c, [0.22, 0.22, 0.25], ellipse(x, y, 5.0, 5.0, a));
+    fill_shade(c, |x, y| mix([0.93, 0.94, 0.96], [0.55, 0.57, 0.61], ((x - 64.0) + (y - 64.0)) / 80.0 + 0.5), ellipse(64.0, 64.0, 31.0, 31.0, 0.0));
+    fill(c, [0.36, 0.38, 0.42], ellipse(64.0, 64.0, 24.0, 24.0, 0.0));
+    for k in 0..6 {
+        let a = k as f32 * std::f32::consts::TAU / 6.0;
+        fill(c, [0.85, 0.86, 0.89], line(64.0, 64.0, 64.0 + a.cos() * 24.0, 64.0 + a.sin() * 24.0, 6.0));
     }
+    fill(c, [0.95, 0.95, 0.97], ellipse(64.0, 64.0, 9.0, 9.0, 0.0));
+    fill(c, [0.55, 0.57, 0.6], ellipse(64.0, 64.0, 4.0, 4.0, 0.0));
+}
+
+/// A ball of packed snow, lit from the upper left, with a little grain.
+fn snowball(c: &mut Canvas) {
+    let r = 58.0;
+    fill_shade(
+        c,
+        move |x, y| {
+            let (nx, ny) = ((x - 64.0) / r, (y - 64.0) / r);
+            let nz = (1.0 - nx * nx - ny * ny).max(0.0).sqrt();
+            let light = (-0.45 * nx - 0.55 * ny + 0.7 * nz).max(0.0);
+            let grain = noise2(x / 3.0, y / 3.0, 9) * 0.06;
+            mix([0.72, 0.79, 0.9], [1.0, 1.0, 1.0], light * 1.15 + grain)
+        },
+        ellipse(64.0, 64.0, r, r, 0.0),
+    );
+}
+
+fn carrot(c: &mut Canvas) {
+    fill_shade(c, |_, y| mix([1.0, 0.66, 0.2], [0.86, 0.38, 0.06], (y - 52.0) / 24.0), poly(&[(30.0, 52.0), (122.0, 64.0), (30.0, 76.0)]));
+    for k in 0..3 {
+        let x = 48.0 + k as f32 * 18.0;
+        fill(c, [0.75, 0.33, 0.05], line(x, 56.0 + k as f32 * 2.0, x + 2.0, 72.0 - k as f32 * 2.0, 1.6));
+    }
+}
+
+fn hat(c: &mut Canvas) {
+    let black = [0.1, 0.1, 0.12];
+    fill(c, black, rrect(18.0, 92.0, 110.0, 102.0, 4.0));
+    fill_shade(c, |x, _| mix([0.24, 0.24, 0.28], [0.06, 0.06, 0.07], (x - 38.0) / 52.0), rrect(38.0, 34.0, 90.0, 95.0, 4.0));
+    fill(c, [0.78, 0.12, 0.14], rrect(38.0, 78.0, 90.0, 88.0, 0.0));
+    fill(c, [0.3, 0.3, 0.34], rrect(38.0, 34.0, 90.0, 37.0, 2.0));
+}
+
+fn arm(c: &mut Canvas) {
+    let brown = [0.4, 0.25, 0.13];
+    fill(c, brown, line(14.0, 110.0, 112.0, 22.0, 6.0));
+    fill(c, brown, line(84.0, 47.0, 112.0, 46.0, 4.0));
+    fill(c, brown, line(96.0, 36.0, 98.0, 12.0, 3.5));
+    fill(c, brown, line(52.0, 76.0, 46.0, 54.0, 3.5));
+}
+
+/// A red-and-white striped canopy with its lines meeting below the middle.
+fn parachute(c: &mut Canvas) {
+    let line_c = [0.35, 0.35, 0.4];
+    for (bx, by) in [(10.0, 50.0), (37.0, 54.0), (64.0, 55.0), (91.0, 54.0), (118.0, 50.0)] {
+        fill(c, line_c, line(bx, by, 64.0, 124.0, 1.4));
+    }
+    fill_shade(
+        c,
+        |x, y| {
+            let stripe = (((x - 6.0) / 116.0 * 6.0).floor() as i32).rem_euclid(2) == 0;
+            let base = if stripe { [0.9, 0.2, 0.2] } else { [0.98, 0.98, 0.97] };
+            mix(base, [base[0] * 0.75, base[1] * 0.75, base[2] * 0.78], (y - 14.0) / 42.0)
+        },
+        |x, y| {
+            let top = ((x - 64.0) / 58.0).powi(2) + ((y - 52.0) / 40.0).powi(2) <= 1.0 && y <= 52.0;
+            // Scalloped hem between the line attachment points.
+            let hem = y <= 50.0 + 4.0 * ((x - 10.0) / 27.0 * std::f32::consts::PI).sin().abs();
+            top || (y > 44.0 && hem && (x - 64.0).abs() <= 57.0 && y <= 56.0)
+        },
+    );
 }
 
 /// Build the whole atlas as premultiplied BGRA bytes (Direct2D's preferred layout).
@@ -516,7 +656,12 @@ pub fn atlas_bgra() -> Vec<u8> {
             sprite::SCARF => scarf(&mut c),
             sprite::PLOW => plow(&mut c),
             sprite::WHEEL => wheel(&mut c),
-            38 | 39 => {}
+            sprite::SNOWBALL => snowball(&mut c),
+            sprite::CARROT => carrot(&mut c),
+            sprite::HAT => hat(&mut c),
+            sprite::ARM => arm(&mut c),
+            sprite::PARACHUTE => parachute(&mut c),
+            43..=47 => {}
             _ => {
                 let count = 3 + (rng.f() * 4.0) as usize;
                 blobs(&mut c, &mut rng, body_fraction(id), count, 0.7);

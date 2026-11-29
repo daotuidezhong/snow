@@ -1,19 +1,32 @@
-//! Visitors on the snow: penguins that waddle along the surfaces (and fall off
-//! window edges onto whatever is below), and a snowplow that drives along the
-//! taskbar pushing the snow ahead of its blade. Pure simulation, no platform code.
+//! Visitors on the snow: penguins and snowplows (and the snowmen penguins
+//! build). Pure simulation, no platform code.
+//!
+//! - A penguin keeps one heading for its whole visit: in from one side, out at
+//!   the other. At a window's edge (or where another window covers the way) it
+//!   hops down and carries on. It hops over a plow coming the other way, and a
+//!   plow catching up from behind slows down behind it.
+//! - Taskbar visitors walk or drive in from the screen edge; window visitors
+//!   float down by parachute. When the window they are on closes or is
+//!   minimized, they open a parachute and drift down off the bottom.
+//! - With enough snow, a penguin may stop and build a snowman out of it.
 
 use crate::art::sprite;
 use crate::pile::{clump_area, Pile, Puff};
 use crate::snow::Rng;
 
 /// Rendered penguin height in logical pixels.
-const PENGUIN_H: f32 = 26.0;
+const PENGUIN_H: f32 = 24.0;
 /// The penguin fills this many of its 128-px atlas cell vertically.
 const PENGUIN_CELL_FILL: f32 = 105.0;
-/// Rendered snowplow length (cab to blade tip) in logical pixels.
-const PLOW_LEN: f32 = 66.0;
+/// Rendered snowplow length (exhaust to blade tip) in logical pixels.
+const PLOW_LEN: f32 = 44.0;
 /// The plow fills this many of its 128-px atlas cell horizontally.
-const PLOW_CELL_FILL: f32 = 108.0;
+const PLOW_CELL_FILL: f32 = 110.0;
+/// Rope length from canopy to load, as a multiple of the load's height.
+const ROPE: f32 = 1.6;
+/// Snowman ball radii (logical px): base, middle, head.
+const BALLS: [f32; 3] = [6.5, 4.8, 3.5];
+const MAX_SNOWMEN: usize = 4;
 
 /// One sprite to draw. `half` is half the quad size in px; `sx` < 0 mirrors.
 #[derive(Clone, Copy, Debug)]
@@ -28,12 +41,58 @@ pub struct Sprite {
     pub tint: [f32; 3],
 }
 
+const WHITE: [f32; 3] = [1.0, 1.0, 1.0];
+
+/// Hanging under a parachute. The canopy is at (cx, cy); the load swings below it.
+#[derive(Clone, Copy, Debug)]
+struct Chute {
+    cx: f32,
+    cy: f32,
+    t: f32,
+    phase: f32,
+    /// Arriving: the pile it is aiming for. Leaving: None (drifts off the bottom).
+    target: Option<u64>,
+}
+
+impl Chute {
+    fn swing(&self) -> f32 {
+        0.32 * (self.t * 1.7 + self.phase).sin()
+    }
+    /// Where the load's ground point (feet / wheels) is.
+    fn load(&self, height: f32) -> (f32, f32) {
+        let a = self.swing();
+        let l = ROPE * height + height;
+        (self.cx - a.sin() * l, self.cy + a.cos() * l)
+    }
+    /// Drift down, swaying. Returns the load point before and after.
+    fn step(&mut self, dt: f32, s: f32, height: f32) -> ((f32, f32), (f32, f32)) {
+        let before = self.load(height);
+        self.t += dt;
+        self.cy += 55.0 * s * dt;
+        self.cx += 14.0 * s * (self.t * 0.9 + self.phase).cos() * dt;
+        (before, self.load(height))
+    }
+}
+
+/// A parachute let go after landing: floats up and away, fading.
+#[derive(Clone, Copy)]
+struct LooseChute {
+    x: f32,
+    y: f32,
+    vx: f32,
+    angle: f32,
+    age: f32,
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum PState {
     Walk,
     Idle,
     Slide,
-    Fall,
+    /// Hopping or tumbling through the air (lands on whatever it meets).
+    Air,
+    Build,
+    Chute,
 }
 
 pub struct Penguin {
@@ -42,32 +101,62 @@ pub struct Penguin {
     pub y: f32,
     vx: f32,
     vy: f32,
+    /// Heading for the whole visit: +1 right, -1 left.
     dir: f32,
     speed: f32,
     state: PState,
     timer: f32,
-    /// Seconds left before it heads for the exit (on the taskbar).
-    life: f32,
     phase: f32,
-    /// Pile it stands on (by id), if any.
+    /// Pile it stands on (by id), and that pile's left edge last frame (to ride
+    /// along when the window is moved).
     on: Option<u64>,
+    on_x0: f32,
     scarf: [f32; 3],
-    leaving: bool,
+    chute: Option<Chute>,
+    /// Snowman being built (index into `snowmen` by id).
+    building: Option<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum PlowState {
+    Drive,
+    Chute,
 }
 
 pub struct Plow {
     pub x: f32,
+    /// Ground point under the plow's centre.
+    pub y: f32,
     dir: f32,
-    pile: u64,
+    pile: Option<u64>,
+    pile_x0: f32,
     front: f32,
     wheel: f32,
     smoke_t: f32,
+    state: PlowState,
+    chute: Option<Chute>,
+    /// Drives on a window (falls off its end by parachute) rather than the taskbar.
+    on_window: bool,
     pub done: bool,
+}
+
+pub struct Snowman {
+    id: u64,
+    pile: u64,
+    pile_x0: f32,
+    pub x: f32,
+    y: f32,
+    /// 0..1 while being built.
+    pub progress: f32,
+    /// Which way the carrot points.
+    face: f32,
+    /// Snow still to scoop up from around it (area, px²).
+    owed: f32,
 }
 
 /// A puff of exhaust: rises, spreads, fades.
 #[derive(Clone, Copy)]
-pub struct Smoke {
+struct Smoke {
     x: f32,
     y: f32,
     vx: f32,
@@ -79,13 +168,16 @@ pub struct Smoke {
 pub struct Visitors {
     pub penguins: Vec<Penguin>,
     pub plows: Vec<Plow>,
+    pub snowmen: Vec<Snowman>,
     smoke: Vec<Smoke>,
+    loose: Vec<LooseChute>,
     pub penguins_on: bool,
     pub plows_on: bool,
     next_penguin: f32,
     next_plow: f32,
     want_penguin: bool,
     want_plow: bool,
+    next_id: u64,
     time: f32,
 }
 
@@ -109,6 +201,32 @@ fn surface_at(p: &Pile, x: f32) -> f32 {
     }
 }
 
+fn pick<T: Copy>(rng: &mut Rng, v: &[T]) -> T {
+    v[((rng.f() * v.len() as f32) as usize).min(v.len() - 1)]
+}
+
+/// The visible stretch of `p` containing `x`, if any.
+fn span_at(p: &Pile, x: f32) -> Option<(f32, f32)> {
+    p.visible.iter().copied().find(|&(a, b)| x >= a && x < b)
+}
+
+fn penguin_quad(s: f32) -> f32 {
+    PENGUIN_H * s * 128.0 / PENGUIN_CELL_FILL
+}
+
+fn plow_quad(s: f32) -> f32 {
+    PLOW_LEN * s * 128.0 / PLOW_CELL_FILL
+}
+
+fn plow_height(s: f32) -> f32 {
+    (112.0 - 12.0) / 128.0 * plow_quad(s)
+}
+
+/// Distance from the plow's centre to its blade tip.
+fn blade_offset(s: f32) -> f32 {
+    (124.0 - 64.0) / 128.0 * plow_quad(s)
+}
+
 impl Default for Visitors {
     fn default() -> Self {
         Self::new()
@@ -120,13 +238,16 @@ impl Visitors {
         Self {
             penguins: Vec::new(),
             plows: Vec::new(),
+            snowmen: Vec::new(),
             smoke: Vec::new(),
+            loose: Vec::new(),
             penguins_on: true,
             plows_on: true,
             next_penguin: 20.0,
             next_plow: 45.0,
             want_penguin: false,
             want_plow: false,
+            next_id: 1,
             time: 0.0,
         }
     }
@@ -139,77 +260,120 @@ impl Visitors {
         self.want_plow = true;
     }
 
-    fn spawn_penguin(&mut self, piles: &[Pile], rng: &mut Rng, scale: f32, width: f32) -> bool {
+    /// Window piles with a visible stretch at least `min` px wide.
+    fn window_spots(piles: &[Pile], floor: Option<usize>, min: f32) -> Vec<(usize, f32, f32)> {
+        let mut out = Vec::new();
+        for (i, p) in piles.iter().enumerate() {
+            if Some(i) == floor {
+                continue;
+            }
+            for &(a, b) in &p.visible {
+                if b - a >= min {
+                    out.push((i, a, b));
+                }
+            }
+        }
+        out
+    }
+
+    fn spawn_penguin(&mut self, piles: &[Pile], rng: &mut Rng, s: f32, width: f32) -> bool {
         let floor = floor_index(piles, width);
-        // Mostly along the taskbar; sometimes out from behind on a window top.
-        let windows: Vec<usize> = (0..piles.len())
-            .filter(|&i| Some(i) != floor && piles[i].visible.iter().any(|(a, b)| b - a >= 160.0 * scale))
-            .collect();
-        let use_window = !windows.is_empty() && (floor.is_none() || rng.f() < 0.35);
+        let spots = Self::window_spots(piles, floor, 140.0 * s);
         let dir = if rng.f() < 0.5 { 1.0 } else { -1.0 };
-        let (pile, x) = if use_window {
-            let i = windows[((rng.f() * windows.len() as f32) as usize).min(windows.len() - 1)];
-            let spans: Vec<&(f32, f32)> = piles[i].visible.iter().filter(|(a, b)| b - a >= 160.0 * scale).collect();
-            let &(a, b) = spans[((rng.f() * spans.len() as f32) as usize).min(spans.len() - 1)];
-            // Step out from the end of the visible stretch, walking inward.
-            (i, if dir > 0.0 { a + 6.0 * scale } else { b - 6.0 * scale })
-        } else if let Some(i) = floor {
-            let p = &piles[i];
-            (i, if dir > 0.0 { p.x0 - 20.0 * scale } else { p.x1 + 20.0 * scale })
-        } else {
-            return false;
-        };
-        let p = &piles[pile];
-        self.penguins.push(Penguin {
-            x,
-            y: surface_at(p, x),
+        let use_window = !spots.is_empty() && (floor.is_none() || rng.f() < 0.4);
+        let quad = penguin_quad(s);
+        let mut pg = Penguin {
+            x: 0.0,
+            y: 0.0,
             vx: 0.0,
             vy: 0.0,
             dir,
-            speed: 22.0 * scale * rng.range(0.8, 1.2),
+            speed: 22.0 * s * rng.range(0.85, 1.15),
             state: PState::Walk,
-            timer: rng.range(3.0, 8.0),
-            life: rng.range(25.0, 60.0),
+            timer: rng.range(4.0, 9.0),
             phase: 0.0,
-            on: Some(p.id),
-            scarf: SCARVES[((rng.f() * SCARVES.len() as f32) as usize).min(SCARVES.len() - 1)],
-            leaving: false,
+            on: None,
+            on_x0: 0.0,
+            scarf: pick(rng, &SCARVES),
+            chute: None,
+            building: None,
+        };
+        if use_window {
+            // Floats down onto the window, near the end it will walk away from.
+            let (i, a, b) = pick(rng, &spots);
+            let land = if dir > 0.0 { a + (b - a) * rng.range(0.1, 0.4) } else { b - (b - a) * rng.range(0.1, 0.4) };
+            let c = Chute { cx: land, cy: -ROPE * quad - quad - 10.0 * s, t: 0.0, phase: rng.range(0.0, 6.28), target: Some(piles[i].id) };
+            pg.chute = Some(c);
+            pg.state = PState::Chute;
+            let (x, y) = c.load(PENGUIN_H * s);
+            pg.x = x;
+            pg.y = y;
+        } else if let Some(i) = floor {
+            let p = &piles[i];
+            pg.x = if dir > 0.0 { p.x0 - 20.0 * s } else { p.x1 + 20.0 * s };
+            pg.y = p.y;
+            pg.on = Some(p.id);
+            pg.on_x0 = p.x0;
+        } else {
+            return false;
+        }
+        self.penguins.push(pg);
+        true
+    }
+
+    fn spawn_plow(&mut self, piles: &[Pile], rng: &mut Rng, s: f32, width: f32, force: bool) -> bool {
+        let floor = floor_index(piles, width);
+        let worth = |p: &Pile| force || p.amount() > 0.25 * (p.x1 - p.x0) * p.max_h * 0.5;
+        let dir = if rng.f() < 0.5 { 1.0 } else { -1.0 };
+        let half = plow_quad(s) / 2.0;
+        // Windows with a long, snowy visible stretch can get a plow too.
+        let spots: Vec<(usize, f32, f32)> =
+            Self::window_spots(piles, floor, 220.0 * s).into_iter().filter(|&(i, _, _)| worth(&piles[i])).collect();
+        let floor_ok = floor.is_some_and(|i| worth(&piles[i]));
+        let use_window = !spots.is_empty() && (!floor_ok || rng.f() < 0.3);
+        if use_window {
+            let (i, a, b) = pick(rng, &spots);
+            let land = if dir > 0.0 { a + half } else { b - half };
+            let c = Chute { cx: land, cy: -ROPE * 40.0 * s - 60.0 * s, t: 0.0, phase: rng.range(0.0, 6.28), target: Some(piles[i].id) };
+            let (x, y) = c.load(plow_height(s));
+            self.plows.push(Plow {
+                x,
+                y,
+                dir,
+                pile: None,
+                pile_x0: 0.0,
+                front: x,
+                wheel: 0.0,
+                smoke_t: 0.0,
+                state: PlowState::Chute,
+                chute: Some(c),
+                on_window: true,
+                done: false,
+            });
+            return true;
+        }
+        let Some(i) = floor.filter(|_| floor_ok) else { return false };
+        let p = &piles[i];
+        let x = if dir > 0.0 { p.x0 - half * 2.0 } else { p.x1 + half * 2.0 };
+        self.plows.push(Plow {
+            x,
+            y: p.y,
+            dir,
+            pile: Some(p.id),
+            pile_x0: p.x0,
+            front: x + dir * blade_offset(s),
+            wheel: 0.0,
+            smoke_t: 0.0,
+            state: PlowState::Drive,
+            chute: None,
+            on_window: false,
+            done: false,
         });
         true
     }
 
-    fn spawn_plow(&mut self, piles: &[Pile], rng: &mut Rng, scale: f32, width: f32) -> bool {
-        let Some(i) = floor_index(piles, width) else { return false };
-        let p = &piles[i];
-        let dir = if rng.f() < 0.5 { 1.0 } else { -1.0 };
-        let half = PLOW_LEN * scale;
-        let x = if dir > 0.0 { p.x0 - half } else { p.x1 + half };
-        let front = x + dir * self.blade_offset(scale);
-        self.plows.push(Plow { x, dir, pile: p.id, front, wheel: 0.0, smoke_t: 0.0, done: false });
-        true
-    }
-
-    /// Quad size of the plow sprite in px.
-    fn plow_quad(scale: f32) -> f32 {
-        PLOW_LEN * scale * 128.0 / PLOW_CELL_FILL
-    }
-
-    /// Distance from the plow's centre to its blade tip.
-    fn blade_offset(&self, scale: f32) -> f32 {
-        (124.0 - 64.0) / 128.0 * Self::plow_quad(scale)
-    }
-
     #[allow(clippy::too_many_arguments)]
-    pub fn step(
-        &mut self,
-        dt: f32,
-        piles: &mut [Pile],
-        puffs: &mut Vec<Puff>,
-        rng: &mut Rng,
-        scale: f32,
-        width: f32,
-        height: f32,
-    ) {
+    pub fn step(&mut self, dt: f32, piles: &mut [Pile], puffs: &mut Vec<Puff>, rng: &mut Rng, scale: f32, width: f32, height: f32) {
         self.time += dt;
         let s = scale;
 
@@ -223,15 +387,9 @@ impl Visitors {
         }
         self.next_plow -= dt;
         if self.want_plow || (self.plows_on && self.next_plow <= 0.0 && self.plows.is_empty()) {
-            // Only bother when there is a fair bit of snow to clear (unless summoned).
-            let worth = floor_index(piles, width).is_some_and(|i| {
-                let p = &piles[i];
-                p.amount() > 0.25 * (p.x1 - p.x0) * p.max_h * 0.5
-            });
-            if self.want_plow || worth {
-                if self.spawn_plow(piles, rng, s, width) {
-                    self.want_plow = false;
-                }
+            let forced = self.want_plow;
+            if self.spawn_plow(piles, rng, s, width, forced) {
+                self.want_plow = false;
                 self.next_plow = rng.range(70.0, 140.0);
             } else {
                 self.next_plow = 10.0;
@@ -242,177 +400,354 @@ impl Visitors {
             p.boost = None;
             p.wall = None;
         }
-        self.step_plows(dt, piles, puffs, rng, s);
+        self.step_snowmen(dt, piles, puffs, rng, s);
+        self.step_plows(dt, piles, puffs, rng, s, height);
         self.step_penguins(dt, piles, puffs, rng, s, width, height);
 
-        // Exhaust.
         for m in &mut self.smoke {
             m.age += dt;
             m.x += m.vx * dt;
             m.y += m.vy * dt;
             m.vy *= (-0.8 * dt).exp();
-            m.r += 6.0 * s * dt;
+            m.r += 5.0 * s * dt;
         }
-        self.smoke.retain(|m| m.age < 1.6);
+        self.smoke.retain(|m| m.age < 1.4);
+        for c in &mut self.loose {
+            c.age += dt;
+            c.x += c.vx * dt;
+            c.y -= 25.0 * s * dt;
+            c.angle += 0.4 * dt;
+        }
+        self.loose.retain(|c| c.age < 2.5);
     }
 
-    fn step_plows(&mut self, dt: f32, piles: &mut [Pile], puffs: &mut Vec<Puff>, rng: &mut Rng, s: f32) {
-        let quad = Self::plow_quad(s);
-        let blade = self.blade_offset(s);
-        let speed = 50.0 * s;
-        for plow in &mut self.plows {
-            let Some(p) = piles.iter_mut().find(|p| p.id == plow.pile) else {
-                plow.done = true;
-                continue;
-            };
-            plow.x += plow.dir * speed * dt;
-            let front = plow.x + plow.dir * blade;
-            // Blade sweeps from last frame's tip to this frame's; a little extra
-            // behind it so nothing that slid back stays under the truck.
-            let back = plow.front - plow.dir * 3.0 * p.cell;
-            let lost = p.plow_push(back, front);
-            plow.front = front;
-            // The bank ahead of the blade may stand tall.
-            if front >= p.x0 && front < p.x1 {
-                p.wall = p.cell_at(front);
-            }
-            if let Some(i) = p.cell_at(front.clamp(p.x0, p.x1 - 0.01)) {
-                let n = p.h.len();
-                let reach = (40.0 * s / p.cell) as usize;
-                p.boost = Some(if plow.dir > 0.0 { (i, (i + reach).min(n - 1)) } else { (i.saturating_sub(reach), i) });
-            }
-            // Snow pushed over the end of the taskbar tumbles off.
-            let mut off = lost;
-            while off > 0.0 {
-                let a = clump_area(rng, s).min(off);
-                off -= a;
-                if a < 2.0 * s * s {
-                    break;
-                }
-                let x = if plow.dir > 0.0 { p.x1 } else { p.x0 };
-                let y = p.y - rng.range(2.0, 10.0) * s;
-                let v = (plow.dir * rng.range(40.0, 110.0) * s, rng.range(-60.0, 10.0) * s);
-                puffs.push(clump(rng, x, y, v, a));
-            }
-            // What the bank can't hold is thrown up over the blade.
-            while p.boost_excess > 0.0 {
-                let a = clump_area(rng, s).min(p.boost_excess);
-                p.boost_excess -= a;
-                if a < 1.0 * s * s {
-                    p.boost_excess = 0.0;
-                    break;
-                }
-                let x = front + plow.dir * rng.range(2.0, 14.0) * s;
-                let y = surface_at(p, x) - rng.range(0.0, 4.0) * s;
-                let v = (plow.dir * rng.range(60.0, 160.0) * s, -rng.range(120.0, 260.0) * s);
-                puffs.push(clump(rng, x, y, v, a));
-            }
-            plow.wheel += plow.dir * speed * dt / (14.0 / 128.0 * quad);
-            plow.smoke_t -= dt;
-            if plow.smoke_t <= 0.0 {
-                plow.smoke_t = rng.range(0.1, 0.2);
-                let (ex, ey) = plow_point(plow, s, 28.0, 22.0, p.y);
-                self.smoke.push(Smoke {
-                    x: ex,
-                    y: ey,
-                    vx: -plow.dir * rng.range(5.0, 20.0) * s,
-                    vy: -rng.range(25.0, 45.0) * s,
-                    r: 2.0 * s,
-                    age: 0.0,
-                });
-            }
-            let gone = if plow.dir > 0.0 { plow.x - quad > p.x1 } else { plow.x + quad < p.x0 };
-            if gone {
-                plow.done = true;
+    fn break_snowman(sm: &Snowman, push: f32, puffs: &mut Vec<Puff>, rng: &mut Rng, s: f32) {
+        let mut y = sm.y;
+        for (k, r) in BALLS.iter().enumerate() {
+            let r = r * s * sm.progress.min(1.0);
+            y -= r * if k == 0 { 1.0 } else { 1.8 };
+            let n = 3 + (r / s) as usize;
+            for _ in 0..n {
+                let a = std::f32::consts::PI * (r * 0.5).powi(2);
+                let v = (push * rng.range(60.0, 160.0) * s + rng.range(-50.0, 50.0) * s, -rng.range(60.0, 200.0) * s);
+                let (cx, cy) = (sm.x + rng.range(-r, r), y + rng.range(-r, r));
+                puffs.push(clump(rng, cx, cy, v, a.max(4.0 * s * s)));
             }
         }
-        self.plows.retain(|p| !p.done);
+    }
+
+    fn step_snowmen(&mut self, dt: f32, piles: &mut [Pile], puffs: &mut Vec<Puff>, rng: &mut Rng, s: f32) {
+        let mut i = 0;
+        while i < self.snowmen.len() {
+            let sm = &mut self.snowmen[i];
+            let Some(p) = piles.iter_mut().find(|p| p.id == sm.pile) else {
+                // Its window went away: it tumbles down in pieces.
+                let sm = self.snowmen.swap_remove(i);
+                Self::break_snowman(&sm, 0.0, puffs, rng, s);
+                continue;
+            };
+            sm.x += p.x0 - sm.pile_x0;
+            sm.pile_x0 = p.x0;
+            // Scoop up the snow it is made of from around its base.
+            if sm.owed > 0.0 {
+                let take = (sm.owed).min(80.0 * s * s * dt * 4.0);
+                sm.owed -= take;
+                let r = 22.0 * s;
+                let cells: Vec<usize> = (0..p.h.len()).filter(|&c| (p.cell_x(c) - sm.x).abs() <= r && p.h[c] > 0.5).collect();
+                if !cells.is_empty() {
+                    let per = take / p.cell / cells.len() as f32;
+                    for c in cells {
+                        p.h[c] = (p.h[c] - per).max(0.3);
+                    }
+                }
+            }
+            sm.y = surface_at(p, sm.x);
+            i += 1;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn step_penguins(
-        &mut self,
-        dt: f32,
-        piles: &mut [Pile],
-        puffs: &mut Vec<Puff>,
-        rng: &mut Rng,
-        s: f32,
-        width: f32,
-        height: f32,
-    ) {
+    fn step_plows(&mut self, dt: f32, piles: &mut [Pile], puffs: &mut Vec<Puff>, rng: &mut Rng, s: f32, height: f32) {
+        let quad = plow_quad(s);
+        let blade = blade_offset(s);
+        let ph = plow_height(s);
+        // Penguins on each pile: (pile, x, dir, moving speed, walking?)
+        let pens: Vec<(Option<u64>, f32, f32, f32, bool)> = self
+            .penguins
+            .iter()
+            .map(|p| (p.on, p.x, p.dir, if p.state == PState::Walk { p.speed } else { 0.0 }, p.state != PState::Air && p.state != PState::Chute))
+            .collect();
+        let mut broken: Vec<(u64, f32)> = Vec::new();
+        for plow in &mut self.plows {
+            match plow.state {
+                PlowState::Chute => {
+                    let mut c = plow.chute.unwrap();
+                    let (before, after) = c.step(dt, s, ph);
+                    plow.x = after.0;
+                    plow.y = after.1;
+                    if let Some(t) = c.target {
+                        if let Some(p) = piles.iter().find(|p| p.id == t) {
+                            if span_at(p, after.0).is_some() {
+                                let top = p.y;
+                                if before.1 <= top && after.1 >= top {
+                                    // Touch down; the chute is let go and floats away.
+                                    plow.y = top;
+                                    plow.pile = Some(t);
+                                    plow.pile_x0 = p.x0;
+                                    plow.front = plow.x + plow.dir * blade;
+                                    plow.state = PlowState::Drive;
+                                    plow.chute = None;
+                                    self.loose.push(LooseChute { x: c.cx, y: c.cy, vx: plow.dir * 12.0 * s, angle: 0.0, age: 0.0 });
+                                    continue;
+                                }
+                            }
+                        } else {
+                            c.target = None;
+                        }
+                    }
+                    plow.chute = Some(c);
+                    if plow.y - ph > height + 20.0 * s {
+                        plow.done = true;
+                    }
+                }
+                PlowState::Drive => {
+                    let Some(p) = plow.pile.and_then(|id| piles.iter_mut().find(|p| p.id == id)) else {
+                        // Its window closed under it: out comes the parachute.
+                        plow.state = PlowState::Chute;
+                        plow.chute = Some(Chute { cx: plow.x, cy: plow.y - ph - ROPE * ph, t: 0.0, phase: rng.range(0.0, 6.28), target: None });
+                        plow.pile = None;
+                        continue;
+                    };
+                    // Ride along if the window was moved.
+                    let shift = p.x0 - plow.pile_x0;
+                    plow.x += shift;
+                    plow.front += shift;
+                    plow.pile_x0 = p.x0;
+                    plow.y = p.y;
+                    // Slow down behind a penguin walking the same way, wait for one
+                    // that has stopped with its back to us; one facing us hops over.
+                    let mut speed = 48.0 * s;
+                    for &(on, px, pdir, pspeed, grounded) in &pens {
+                        if on != plow.pile || !grounded {
+                            continue;
+                        }
+                        let gap = (px - plow.front) * plow.dir;
+                        if gap > 0.0 && gap < 16.0 * s && pdir == plow.dir {
+                            speed = speed.min(pspeed * 0.95);
+                        }
+                    }
+                    plow.x += plow.dir * speed * dt;
+                    let front = plow.x + plow.dir * blade;
+                    let back = plow.front - plow.dir * 3.0 * p.cell;
+                    // The end of the road: the pile's end, or (on a window) where the
+                    // visible stretch runs out under another window.
+                    let road_end = if plow.on_window {
+                        match span_at(p, plow.x) {
+                            Some((a, b)) => if plow.dir > 0.0 { b } else { a },
+                            None => plow.x,
+                        }
+                    } else if plow.dir > 0.0 {
+                        p.x1
+                    } else {
+                        p.x0
+                    };
+                    let lost = p.plow_push(back, front);
+                    plow.front = front;
+                    for sm in self.snowmen.iter().filter(|sm| Some(sm.pile) == plow.pile) {
+                        let d = (sm.x - front) * plow.dir;
+                        if (-4.0 * s..=0.0).contains(&d) {
+                            broken.push((sm.id, plow.dir));
+                        }
+                    }
+                    if front >= p.x0 && front < p.x1 {
+                        p.wall = p.cell_at(front);
+                    }
+                    if let Some(i) = p.cell_at(front.clamp(p.x0, p.x1 - 0.01)) {
+                        let n = p.h.len();
+                        let reach = (30.0 * s / p.cell) as usize;
+                        p.boost = Some(if plow.dir > 0.0 { (i, (i + reach).min(n - 1)) } else { (i.saturating_sub(reach), i) });
+                    }
+                    let mut off = lost;
+                    while off > 2.0 * s * s {
+                        let a = clump_area(rng, s).min(off);
+                        off -= a;
+                        let x = if plow.dir > 0.0 { p.x1 } else { p.x0 };
+                        let y = p.y - rng.range(2.0, 8.0) * s;
+                        let v = (plow.dir * rng.range(40.0, 110.0) * s, rng.range(-60.0, 10.0) * s);
+                        puffs.push(clump(rng, x, y, v, a));
+                    }
+                    while p.boost_excess > 1.0 * s * s {
+                        let a = clump_area(rng, s).min(p.boost_excess);
+                        p.boost_excess -= a;
+                        let x = front + plow.dir * rng.range(2.0, 10.0) * s;
+                        let y = surface_at(p, x) - rng.range(0.0, 3.0) * s;
+                        let v = (plow.dir * rng.range(50.0, 140.0) * s, -rng.range(100.0, 220.0) * s);
+                        puffs.push(clump(rng, x, y, v, a));
+                    }
+                    p.boost_excess = 0.0;
+                    plow.wheel += plow.dir * speed * dt / (14.0 / 128.0 * quad);
+                    plow.smoke_t -= dt;
+                    if plow.smoke_t <= 0.0 {
+                        plow.smoke_t = rng.range(0.12, 0.22);
+                        let (ex, ey) = cell_point(plow.x, plow.y, plow.dir, quad, 24.5, 13.0);
+                        self.smoke.push(Smoke { x: ex, y: ey, vx: -plow.dir * rng.range(4.0, 14.0) * s, vy: -rng.range(20.0, 36.0) * s, r: 1.4 * s, age: 0.0 });
+                    }
+                    let past = (plow.x - road_end) * plow.dir;
+                    if plow.on_window && past > 0.0 {
+                        // Drove off the end of the window: chute opens.
+                        plow.state = PlowState::Chute;
+                        plow.chute = Some(Chute { cx: plow.x, cy: plow.y - ph - ROPE * ph, t: 0.0, phase: rng.range(0.0, 6.28), target: None });
+                        plow.pile = None;
+                    } else if !plow.on_window && past > quad {
+                        plow.done = true;
+                    }
+                }
+            }
+        }
+        self.plows.retain(|p| !p.done);
+        for (id, push) in broken {
+            if let Some(i) = self.snowmen.iter().position(|s| s.id == id) {
+                let sm = self.snowmen.swap_remove(i);
+                Self::break_snowman(&sm, push, puffs, rng, s);
+                for pg in &mut self.penguins {
+                    if pg.building == Some(id) {
+                        pg.building = None;
+                        pg.state = PState::Idle;
+                        pg.timer = 0.5;
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_penguins(&mut self, dt: f32, piles: &mut [Pile], puffs: &mut Vec<Puff>, rng: &mut Rng, s: f32, width: f32, height: f32) {
         let floor_id = floor_index(piles, width).map(|i| piles[i].id);
         let g = 900.0 * s;
-        let plows: Vec<(u64, f32, f32)> = self.plows.iter().map(|p| (p.pile, p.x, p.dir)).collect();
+        let ph = PENGUIN_H * s;
+        let plows: Vec<(Option<u64>, f32, f32)> =
+            self.plows.iter().filter(|p| p.state == PlowState::Drive).map(|p| (p.pile, p.x + p.dir * blade_offset(s), p.dir)).collect();
+        let mut new_snowmen: Vec<Snowman> = Vec::new();
+        let mut snowmen_count = self.snowmen.len();
         for pg in &mut self.penguins {
             let pile_i = pg.on.and_then(|id| piles.iter().position(|p| p.id == id));
-            if pg.state != PState::Fall && pile_i.is_none() {
-                // The window it stood on moved or closed.
-                pg.state = PState::Fall;
-                pg.vx = pg.dir * pg.speed * 0.5;
-                pg.vy = 0.0;
+            let grounded = matches!(pg.state, PState::Walk | PState::Idle | PState::Slide | PState::Build);
+            if grounded && pile_i.is_none() {
+                // The window under it closed or was minimized: parachute!
+                pg.state = PState::Chute;
+                pg.chute = Some(Chute { cx: pg.x, cy: pg.y - ph - ROPE * ph, t: 0.0, phase: rng.range(0.0, 6.28), target: None });
                 pg.on = None;
+                pg.building = None;
+            }
+            if let Some(i) = pile_i {
+                // Ride along with a window being moved.
+                let p = &piles[i];
+                pg.x += p.x0 - pg.on_x0;
+                pg.on_x0 = p.x0;
             }
             pg.timer -= dt;
-            pg.life -= dt;
-            let on_floor = pg.on.is_some() && pg.on == floor_id;
-            if on_floor && pg.life <= 0.0 && !pg.leaving {
-                // Time to go: head for the nearer end of the taskbar.
-                let p = &piles[pile_i.unwrap()];
-                pg.dir = if pg.x - p.x0 < p.x1 - pg.x { -1.0 } else { 1.0 };
-                pg.leaving = true;
-                pg.state = PState::Walk;
-            }
             match pg.state {
                 PState::Walk => {
                     let i = pile_i.unwrap();
-                    // Step aside for a plow coming this way: turn and walk ahead of it.
-                    for &(pid, px, pdir) in &plows {
-                        if Some(pid) == pg.on && (px - pg.x) * pdir < 0.0 && (px - pg.x).abs() < 120.0 * s {
-                            pg.dir = pdir;
-                            pg.leaving = true;
+                    // A plow coming the other way: hop right over it.
+                    let mut hop = false;
+                    for &(pid, front, pdir) in &plows {
+                        let gap = (pg.x - front) * pdir;
+                        if pid == pg.on && pdir != pg.dir && gap > 0.0 && gap < 14.0 * s {
+                            hop = true;
                         }
+                    }
+                    if hop {
+                        pg.state = PState::Air;
+                        pg.vx = pg.dir * pg.speed * 1.4;
+                        pg.vy = -330.0 * s;
+                        pg.on = None;
+                        continue;
                     }
                     let before = pg.phase;
                     pg.phase += dt * 7.0;
                     let nx = pg.x + pg.dir * pg.speed * dt;
                     let p = &mut piles[i];
-                    let outside = nx < p.x0 || nx >= p.x1;
-                    if outside && Some(p.id) == floor_id {
+                    let is_floor = Some(p.id) == floor_id;
+                    let blocked = nx < p.x0 || nx >= p.x1 || !p.is_visible(nx);
+                    if blocked && is_floor {
                         // Off the end of the taskbar: keep walking off screen.
                         pg.x = nx;
                         pg.y = p.y;
-                    } else if outside {
-                        // Off the edge of a window: tumble down.
-                        pg.state = PState::Fall;
-                        pg.vx = pg.dir * pg.speed;
-                        pg.vy = -40.0 * s;
+                    } else if blocked {
+                        // End of the window, or another window in the way: hop down.
+                        pg.state = PState::Air;
+                        pg.vx = pg.dir * pg.speed * 1.2;
+                        pg.vy = -120.0 * s;
                         pg.on = None;
                         pg.x = nx;
-                    } else if !p.is_visible(nx) {
-                        // Another window is in the way: turn back.
-                        pg.dir = -pg.dir;
                     } else {
                         pg.x = nx;
                         // A footprint at every step; then stand in it.
                         if (before / std::f32::consts::PI).floor() != (pg.phase / std::f32::consts::PI).floor() {
-                            let foot = pg.x + pg.dir * if (pg.phase / std::f32::consts::PI) as i64 % 2 == 0 { 3.0 } else { -3.0 } * s;
-                            p.press(foot, 2.5 * s, 0.75);
+                            let side = if (pg.phase / std::f32::consts::PI) as i64 % 2 == 0 { 3.0 } else { -3.0 };
+                            p.press(pg.x + pg.dir * side * s, 2.5 * s, 0.75);
                         }
                         pg.y = surface_at(p, nx);
-                    }
-                    if pg.timer <= 0.0 && !pg.leaving {
                         let depth = p.cell_at(pg.x).map(|c| p.h[c]).unwrap_or(0.0);
-                        let r = rng.f();
-                        if depth > 3.0 * s && r < 0.3 {
+                        let away_from_ends = pg.x - p.x0 > 40.0 * s && p.x1 - pg.x > 40.0 * s;
+                        let ahead = pg.x + pg.dir * 12.0 * s;
+                        let room = p.is_visible(ahead)
+                            && self.snowmen.iter().chain(new_snowmen.iter()).all(|sm| sm.pile != p.id || (sm.x - ahead).abs() > 45.0 * s);
+                        if depth >= (0.45 * p.max_h).max(5.0 * s) && away_from_ends && room && snowmen_count < MAX_SNOWMEN && rng.f() < dt * 0.08 {
+                            // Plenty of snow here: build a snowman.
+                            let id = self.next_id;
+                            self.next_id += 1;
+                            let volume: f32 = BALLS.iter().map(|r| std::f32::consts::PI * (r * s).powi(2)).sum();
+                            new_snowmen.push(Snowman {
+                                id,
+                                pile: p.id,
+                                pile_x0: p.x0,
+                                x: ahead,
+                                y: surface_at(p, ahead),
+                                progress: 0.0,
+                                face: -pg.dir,
+                                owed: volume,
+                            });
+                            snowmen_count += 1;
+                            pg.building = Some(id);
+                            pg.state = PState::Build;
+                            pg.timer = 7.0;
+                        }
+                    }
+                    if pg.state == PState::Walk && pg.timer <= 0.0 {
+                        // Pause now and then; in deep snow, sometimes a belly slide.
+                        let depth = p.cell_at(pg.x).map(|c| p.h[c]).unwrap_or(0.0);
+                        if depth > 3.0 * s && rng.f() < 0.35 {
                             pg.state = PState::Slide;
                             pg.vx = pg.dir * 75.0 * s;
                             pg.timer = 4.0;
-                        } else if r < 0.75 {
-                            pg.state = PState::Idle;
-                            pg.timer = rng.range(1.5, 4.0);
                         } else {
-                            pg.dir = -pg.dir;
-                            pg.timer = rng.range(3.0, 8.0);
+                            pg.state = PState::Idle;
+                            pg.timer = rng.range(1.0, 3.0);
+                        }
+                    }
+                }
+                PState::Build => {
+                    pg.phase += dt * 10.0;
+                    if let Some(i) = pile_i {
+                        pg.y = surface_at(&piles[i], pg.x);
+                    }
+                    let id = pg.building;
+                    let done = pg.timer <= 0.0;
+                    if let Some(sm) = self.snowmen.iter_mut().chain(new_snowmen.iter_mut()).find(|sm| Some(sm.id) == id) {
+                        sm.progress = (1.0 - pg.timer / 7.0).clamp(0.0, 1.0);
+                    }
+                    if done || id.is_none() {
+                        pg.building = None;
+                        // Admire it a moment, or slide off on its belly.
+                        if rng.f() < 0.5 {
+                            pg.state = PState::Idle;
+                            pg.timer = rng.range(2.0, 4.0);
+                        } else {
+                            pg.state = PState::Slide;
+                            pg.vx = pg.dir * 80.0 * s;
+                            pg.timer = 4.0;
                         }
                     }
                 }
@@ -421,13 +756,9 @@ impl Visitors {
                     if let Some(i) = pile_i {
                         pg.y = surface_at(&piles[i], pg.x);
                     }
-                    // Looks around now and then.
-                    if rng.f() < dt * 0.4 {
-                        pg.dir = -pg.dir;
-                    }
                     if pg.timer <= 0.0 {
                         pg.state = PState::Walk;
-                        pg.timer = rng.range(3.0, 8.0);
+                        pg.timer = rng.range(4.0, 9.0);
                     }
                 }
                 PState::Slide => {
@@ -436,9 +767,8 @@ impl Visitors {
                     pg.vx *= (-0.6 * dt).exp();
                     let nx = pg.x + pg.vx * dt;
                     if nx < p.x0 || nx >= p.x1 || !p.is_visible(nx) {
-                        // Bump the end: stand back up.
-                        pg.state = PState::Idle;
-                        pg.timer = 1.0;
+                        pg.state = PState::Walk;
+                        pg.timer = rng.range(4.0, 9.0);
                     } else {
                         pg.x = nx;
                         // The belly carves a shallow trough.
@@ -451,107 +781,236 @@ impl Visitors {
                     }
                     if pg.vx.abs() < 15.0 * s || pg.timer <= 0.0 {
                         pg.state = PState::Walk;
-                        pg.timer = rng.range(3.0, 8.0);
+                        pg.timer = rng.range(4.0, 9.0);
                     }
                 }
-                PState::Fall => {
+                PState::Air => {
                     let prev = pg.y;
                     pg.vy += g * dt;
                     pg.x += pg.vx * dt;
                     pg.y += pg.vy * dt;
-                    // Land on the first visible surface it crosses.
-                    for p in piles.iter_mut() {
-                        if pg.x >= p.x0 && pg.x < p.x1 && p.is_visible(pg.x) {
-                            let top = surface_at(p, pg.x);
-                            if prev <= top && pg.y >= top && pg.vy > 0.0 {
-                                pg.y = top;
-                                pg.on = Some(p.id);
-                                pg.state = PState::Idle;
-                                pg.timer = rng.range(0.8, 1.6);
-                                // A little poof of snow where it lands.
-                                for _ in 0..6 {
-                                    let v = (rng.range(-60.0, 60.0) * s, -rng.range(30.0, 90.0) * s);
-                                    puffs.push(powder(rng, pg.x, top, v, s));
+                    if pg.vy > 0.0 {
+                        for p in piles.iter_mut() {
+                            if pg.x >= p.x0 && pg.x < p.x1 && p.is_visible(pg.x) {
+                                let top = surface_at(p, pg.x);
+                                if prev <= top && pg.y >= top {
+                                    pg.y = top;
+                                    pg.on = Some(p.id);
+                                    pg.on_x0 = p.x0;
+                                    pg.state = PState::Idle;
+                                    pg.timer = rng.range(0.5, 1.2);
+                                    for _ in 0..6 {
+                                        let v = (rng.range(-60.0, 60.0) * s, -rng.range(30.0, 90.0) * s);
+                                        puffs.push(powder(rng, pg.x, top, v, s));
+                                    }
+                                    p.press(pg.x, 5.0 * s, 0.7);
+                                    break;
                                 }
-                                p.press(pg.x, 5.0 * s, 0.7);
-                                break;
                             }
                         }
                     }
                 }
+                PState::Chute => {
+                    let mut c = pg.chute.unwrap();
+                    let (before, after) = c.step(dt, s, ph);
+                    pg.x = after.0;
+                    pg.y = after.1;
+                    let mut landed = false;
+                    if let Some(t) = c.target {
+                        if let Some(p) = piles.iter_mut().find(|p| p.id == t) {
+                            if p.is_visible(after.0) && after.0 >= p.x0 && after.0 < p.x1 {
+                                let top = surface_at(p, after.0);
+                                if before.1 <= top && after.1 >= top {
+                                    pg.y = top;
+                                    pg.on = Some(t);
+                                    pg.on_x0 = p.x0;
+                                    pg.state = PState::Idle;
+                                    pg.timer = rng.range(0.8, 1.5);
+                                    p.press(pg.x, 4.0 * s, 0.8);
+                                    self.loose.push(LooseChute { x: c.cx, y: c.cy, vx: pg.dir * 10.0 * s, angle: 0.0, age: 0.0 });
+                                    landed = true;
+                                }
+                            }
+                        } else {
+                            c.target = None;
+                        }
+                    }
+                    pg.chute = if landed { None } else { Some(c) };
+                }
             }
         }
-        // Gone once off screen or fallen past the bottom.
+        self.snowmen.extend(new_snowmen);
+        // Gone once off screen or past the bottom.
         let margin = 60.0 * s;
-        self.penguins.retain(|p| p.x > -margin && p.x < width + margin && p.y < height + margin);
+        self.penguins.retain(|p| p.x > -margin && p.x < width + margin && p.y < height + margin + ph);
     }
 
     /// Everything to draw, in back-to-front order.
     pub fn sprites(&self, piles: &[Pile], scale: f32, out: &mut Vec<Sprite>) {
         let s = scale;
-        let white = [1.0, 1.0, 1.0];
-        let visible = |id: Option<u64>, x: f32| {
+        let shown = |id: Option<u64>, x: f32| {
             id.and_then(|id| piles.iter().find(|p| p.id == id)).is_none_or(|p| x < p.x0 || x >= p.x1 || p.is_visible(x))
         };
         for m in &self.smoke {
-            let a = 0.45 * (1.0 - m.age / 1.6);
+            let a = 0.4 * (1.0 - m.age / 1.4);
             out.push(Sprite { id: sprite::DISC[2], x: m.x, y: m.y, half: m.r / 0.3, angle: 0.0, sx: 1.0, alpha: a, tint: [0.62, 0.64, 0.68] });
         }
+        for c in &self.loose {
+            let a = 1.0 - c.age / 2.5;
+            out.push(Sprite { id: sprite::PARACHUTE, x: c.x, y: c.y, half: canopy_half(PENGUIN_H * s), angle: c.angle, sx: 1.0, alpha: a, tint: WHITE });
+        }
+        for sm in &self.snowmen {
+            if shown(Some(sm.pile), sm.x) {
+                snowman_sprites(sm, s, out);
+            }
+        }
         for plow in &self.plows {
-            let Some(p) = piles.iter().find(|p| p.id == plow.pile) else { continue };
-            if !visible(Some(p.id), plow.x) {
-                continue;
+            let mut v = Vec::new();
+            plow_sprites(plow, self.time, s, &mut v);
+            match (plow.state, plow.chute) {
+                (PlowState::Chute, Some(c)) => hang(&c, plow.x, plow.y, plow_height(s), &mut v, out),
+                _ if shown(plow.pile, plow.x) => out.extend(v),
+                _ => {}
             }
-            let quad = Self::plow_quad(s);
-            let cy = p.y - (112.0 - 64.0) / 128.0 * quad;
-            out.push(Sprite { id: sprite::PLOW, x: plow.x, y: cy, half: quad / 2.0, angle: 0.0, sx: plow.dir, alpha: 1.0, tint: white });
-            let wr = 14.0 / 128.0 * quad;
-            for wx in [38.0, 86.0] {
-                let (x, y) = plow_point(plow, s, wx, 98.0, p.y);
-                out.push(Sprite { id: sprite::WHEEL, x, y, half: wr * 64.0 / 58.0, angle: plow.wheel, sx: 1.0, alpha: 1.0, tint: white });
-            }
-            // Amber beacon, blinking.
-            let blink = ((self.time * 6.0).sin() * 0.5 + 0.5).powi(3);
-            let (bx, by) = plow_point(plow, s, 48.0, 30.0, p.y);
-            out.push(Sprite { id: sprite::DISC[2], x: bx, y: by, half: 7.0 * s / 0.3 * 0.5, angle: 0.0, sx: 1.0, alpha: 0.35 + 0.6 * blink, tint: [1.0, 0.62, 0.1] });
-            out.push(Sprite { id: sprite::DISC[0], x: bx, y: by, half: 2.2 * s / 0.42, angle: 0.0, sx: 1.0, alpha: 1.0, tint: [1.0, 0.75, 0.25] });
         }
         for pg in &self.penguins {
-            if !visible(pg.on, pg.x) {
-                continue;
+            let mut v = Vec::new();
+            penguin_sprites(pg, s, &mut v);
+            match (pg.state, pg.chute) {
+                (PState::Chute, Some(c)) => hang(&c, pg.x, pg.y, PENGUIN_H * s, &mut v, out),
+                _ if shown(pg.on, pg.x) => out.extend(v),
+                _ => {}
             }
-            let quad = PENGUIN_H * s * 128.0 / PENGUIN_CELL_FILL;
-            let foot = (121.0 - 64.0) / 128.0 * quad;
-            let (pose, angle, bob) = match pg.state {
-                PState::Walk => {
-                    let sn = pg.phase.sin();
-                    let pose = if sn > 0.35 { 1 } else if sn < -0.35 { 2 } else { 0 };
-                    (pose, 0.12 * sn, -1.2 * s * sn.abs())
-                }
-                // Belly down, head first.
-                PState::Slide => (0, pg.dir * 1.45, 0.0),
-                PState::Fall => (0, pg.dir * 0.35, 0.0),
-                PState::Idle => (0, 0.0, 0.0),
-            };
-            // Rotate about the feet, so the body tips over its feet.
-            let (sa, ca) = angle.sin_cos();
-            let (cx, cy) = if pg.state == PState::Slide {
-                (pg.x, pg.y - 0.25 * quad)
-            } else {
-                (pg.x + sa * foot, pg.y - ca * foot + bob)
-            };
-            let id = sprite::PENGUIN[pose];
-            out.push(Sprite { id, x: cx, y: cy, half: quad / 2.0, angle, sx: pg.dir, alpha: 1.0, tint: white });
-            out.push(Sprite { id: sprite::SCARF, x: cx, y: cy, half: quad / 2.0, angle, sx: pg.dir, alpha: 1.0, tint: pg.scarf });
         }
     }
 }
 
-/// A point given in the plow sprite's cell coordinates (facing right), in world px.
-fn plow_point(plow: &Plow, scale: f32, cx: f32, cy: f32, ground: f32) -> (f32, f32) {
-    let quad = Visitors::plow_quad(scale);
-    let centre_y = ground - (112.0 - 64.0) / 128.0 * quad;
-    (plow.x + plow.dir * (cx - 64.0) / 128.0 * quad, centre_y + (cy - 64.0) / 128.0 * quad)
+/// Canopy quad half-size for a load of `height`: its lines (which meet at the
+/// bottom of the sprite, cell y 124, from the hem at cell y 52) span the rope.
+fn canopy_half(height: f32) -> f32 {
+    ROPE * height * 128.0 / (2.0 * 72.0)
+}
+
+/// Draw `load` (laid out upright around its ground point (gx, gy)) hanging under
+/// the chute's canopy. The whole rig swings about the canopy by the chute's angle.
+fn hang(c: &Chute, gx: f32, gy: f32, height: f32, load: &mut [Sprite], out: &mut Vec<Sprite>) {
+    let a = c.swing();
+    let (sa, ca) = a.sin_cos();
+    // Clockwise rotation in screen space (y down), matching Direct2D's angles.
+    let rot = |dx: f32, dy: f32| (dx * ca - dy * sa, dx * sa + dy * ca);
+    let l = ROPE * height + height;
+    for sp in load.iter_mut() {
+        let (rx, ry) = rot(sp.x - gx, l + (sp.y - gy));
+        sp.x = c.cx + rx;
+        sp.y = c.cy + ry;
+        sp.angle += a;
+    }
+    let half = canopy_half(height);
+    let (rx, ry) = rot(0.0, ROPE * height - (124.0 - 64.0) / 128.0 * 2.0 * half);
+    out.push(Sprite { id: sprite::PARACHUTE, x: c.cx + rx, y: c.cy + ry, half, angle: a, sx: 1.0, alpha: 1.0, tint: WHITE });
+    out.extend_from_slice(load);
+}
+
+/// A point given in the plow sprite's cell coordinates (facing right), in world px,
+/// for a plow whose ground point is (x, y).
+fn cell_point(x: f32, y: f32, dir: f32, quad: f32, cx: f32, cy: f32) -> (f32, f32) {
+    let centre_y = y - (112.0 - 64.0) / 128.0 * quad;
+    (x + dir * (cx - 64.0) / 128.0 * quad, centre_y + (cy - 64.0) / 128.0 * quad)
+}
+
+fn plow_sprites(plow: &Plow, time: f32, s: f32, out: &mut Vec<Sprite>) {
+    let quad = plow_quad(s);
+    let cy = plow.y - (112.0 - 64.0) / 128.0 * quad;
+    out.push(Sprite { id: sprite::PLOW, x: plow.x, y: cy, half: quad / 2.0, angle: 0.0, sx: plow.dir, alpha: 1.0, tint: WHITE });
+    let wr = 14.0 / 128.0 * quad;
+    for wx in [38.0, 86.0] {
+        let (x, y) = cell_point(plow.x, plow.y, plow.dir, quad, wx, 98.0);
+        out.push(Sprite { id: sprite::WHEEL, x, y, half: wr * 64.0 / 58.0, angle: plow.wheel, sx: 1.0, alpha: 1.0, tint: WHITE });
+    }
+    // Two amber beacons, flashing alternately.
+    for (k, bx) in [35.0, 51.0].into_iter().enumerate() {
+        let blink = ((time * 6.0 + k as f32 * std::f32::consts::PI).sin() * 0.5 + 0.5).powi(3);
+        let (x, y) = cell_point(plow.x, plow.y, plow.dir, quad, bx, 30.5);
+        out.push(Sprite { id: sprite::DISC[2], x, y, half: 4.0 * s / 0.3, angle: 0.0, sx: 1.0, alpha: 0.25 + 0.6 * blink, tint: [1.0, 0.6, 0.1] });
+        out.push(Sprite { id: sprite::DISC[0], x, y, half: 1.3 * s / 0.42, angle: 0.0, sx: 1.0, alpha: 1.0, tint: [1.0, 0.72 + 0.2 * blink, 0.2] });
+    }
+}
+
+fn penguin_sprites(pg: &Penguin, s: f32, out: &mut Vec<Sprite>) {
+    let quad = penguin_quad(s);
+    let foot = (121.0 - 64.0) / 128.0 * quad;
+    let (pose, angle, bob) = match pg.state {
+        PState::Walk => {
+            let sn = pg.phase.sin();
+            let pose = if sn > 0.35 { 1 } else if sn < -0.35 { 2 } else { 0 };
+            (pose, 0.12 * sn, -1.1 * s * sn.abs())
+        }
+        // Patting the snowman into shape: a quick shuffle and bounce.
+        PState::Build => {
+            let sn = pg.phase.sin();
+            (if sn > 0.0 { 1 } else { 0 }, pg.dir * 0.1 * sn, -1.5 * s * sn.abs())
+        }
+        // Belly down, head first.
+        PState::Slide => (0, pg.dir * 1.45, 0.0),
+        PState::Air => (1, pg.dir * 0.3, 0.0),
+        PState::Chute => (0, 0.0, 0.0),
+        PState::Idle => (0, 0.0, 0.0),
+    };
+    // Rotate about the feet, so the body tips over its feet.
+    let (sa, ca) = angle.sin_cos();
+    let (cx, cy) = if pg.state == PState::Slide { (pg.x, pg.y - 0.25 * quad) } else { (pg.x + sa * foot, pg.y - ca * foot + bob) };
+    out.push(Sprite { id: sprite::PENGUIN[pose], x: cx, y: cy, half: quad / 2.0, angle, sx: pg.dir, alpha: 1.0, tint: WHITE });
+    out.push(Sprite { id: sprite::SCARF, x: cx, y: cy, half: quad / 2.0, angle, sx: pg.dir, alpha: 1.0, tint: pg.scarf });
+}
+
+fn snowman_sprites(sm: &Snowman, s: f32, out: &mut Vec<Sprite>) {
+    let p = sm.progress;
+    // Each ball rolls into being in turn; then the face, arms and hat.
+    let grow = |a: f32, b: f32| ((p - a) / (b - a)).clamp(0.0, 1.0);
+    let k = [grow(0.0, 0.35), grow(0.35, 0.6), grow(0.6, 0.8)];
+    let r = [BALLS[0] * s * k[0], BALLS[1] * s * k[1], BALLS[2] * s * k[2]];
+    let ball_half = |r: f32| r * 64.0 / 58.0;
+    let y0 = sm.y - r[0] * 0.9;
+    let y1 = y0 - r[0] * 0.8 - r[1] * 0.8;
+    let y2 = y1 - r[1] * 0.75 - r[2] * 0.85;
+    let deco = grow(0.8, 1.0);
+    if deco > 0.0 {
+        // Twig arms out of the middle ball, behind it.
+        let arm = 6.0 * s;
+        out.push(Sprite { id: sprite::ARM, x: sm.x + r[1] + arm * 0.35, y: y1 - arm * 0.2, half: arm * 0.5, angle: 0.15, sx: 1.0, alpha: deco, tint: WHITE });
+        out.push(Sprite { id: sprite::ARM, x: sm.x - r[1] - arm * 0.35, y: y1 - arm * 0.2, half: arm * 0.5, angle: -0.15, sx: -1.0, alpha: deco, tint: WHITE });
+    }
+    for (rad, y) in [(r[0], y0), (r[1], y1), (r[2], y2)] {
+        if rad > 0.2 {
+            out.push(Sprite { id: sprite::SNOWBALL, x: sm.x, y, half: ball_half(rad), angle: 0.0, sx: 1.0, alpha: 1.0, tint: WHITE });
+        }
+    }
+    if deco > 0.0 {
+        let coal = [0.08, 0.08, 0.1];
+        let dot = |x: f32, y: f32, r: f32| Sprite { id: sprite::DISC[0], x, y, half: r / 0.42, angle: 0.0, sx: 1.0, alpha: deco, tint: coal };
+        // Buttons down the middle ball.
+        out.push(dot(sm.x + sm.face * r[1] * 0.25, y1 - r[1] * 0.35, 0.65 * s));
+        out.push(dot(sm.x + sm.face * r[1] * 0.3, y1 + r[1] * 0.2, 0.65 * s));
+        // Eyes and carrot, turned a little towards `face`.
+        out.push(dot(sm.x + sm.face * r[2] * 0.15 - r[2] * 0.35, y2 - r[2] * 0.25, 0.55 * s));
+        out.push(dot(sm.x + sm.face * r[2] * 0.15 + r[2] * 0.35, y2 - r[2] * 0.25, 0.55 * s));
+        let nose = 4.5 * s;
+        out.push(Sprite {
+            id: sprite::CARROT,
+            x: sm.x + sm.face * (r[2] * 0.3 + nose * 0.35),
+            y: y2 + r[2] * 0.12,
+            half: nose * 0.5,
+            angle: 0.0,
+            sx: sm.face,
+            alpha: deco,
+            tint: WHITE,
+        });
+    }
+    let hat = grow(0.92, 1.0);
+    if hat > 0.0 {
+        let h = 5.5 * s;
+        out.push(Sprite { id: sprite::HAT, x: sm.x, y: y2 - r[2] * 0.75 - h * 0.25, half: h * 0.5, angle: -0.12 * sm.face, sx: 1.0, alpha: hat, tint: WHITE });
+    }
 }
 
 fn clump(rng: &mut Rng, x: f32, y: f32, v: (f32, f32), area: f32) -> Puff {
@@ -591,9 +1050,12 @@ mod tests {
     use super::*;
     use crate::pile::Ledge;
 
+    const FLOOR: u64 = 100;
+    const WIN: u64 = 1;
+
     fn piles() -> Vec<Pile> {
-        let floor = Ledge { id: 100, x0: 0.0, x1: 1600.0, y: 860.0, visible: vec![(0.0, 1600.0)], max_h: 16.0 };
-        let win = Ledge { id: 1, x0: 400.0, x1: 900.0, y: 300.0, visible: vec![(400.0, 900.0)], max_h: 12.0 };
+        let floor = Ledge { id: FLOOR, x0: 0.0, x1: 1600.0, y: 860.0, visible: vec![(0.0, 1600.0)], max_h: 16.0 };
+        let win = Ledge { id: WIN, x0: 400.0, x1: 900.0, y: 300.0, visible: vec![(400.0, 900.0)], max_h: 12.0 };
         let mut v = vec![Pile::new(&floor, 3.0), Pile::new(&win, 3.0)];
         for p in &mut v {
             for h in p.h.iter_mut() {
@@ -603,118 +1065,244 @@ mod tests {
         v
     }
 
+    fn quiet() -> Visitors {
+        let mut v = Visitors::new();
+        v.penguins_on = false;
+        v.plows_on = false;
+        v
+    }
+
+    /// Same order as `Snow::step`: piles settle, then visitors move on them.
+    fn tick(v: &mut Visitors, piles: &mut [Pile], puffs: &mut Vec<Puff>, rng: &mut Rng) {
+        for p in piles.iter_mut() {
+            p.relax();
+        }
+        v.step(1.0 / 60.0, piles, puffs, rng, 1.0, 1600.0, 900.0);
+    }
+
     fn run(v: &mut Visitors, piles: &mut [Pile], puffs: &mut Vec<Puff>, rng: &mut Rng, secs: f32) {
         for _ in 0..(secs * 60.0) as usize {
-            v.step(1.0 / 60.0, piles, puffs, rng, 1.0, 1600.0, 900.0);
-            for p in piles.iter_mut() {
-                p.relax();
-            }
+            tick(v, piles, puffs, rng);
+        }
+    }
+
+    fn walker(on: u64, x: f32, y: f32, dir: f32) -> Penguin {
+        Penguin {
+            x,
+            y,
+            vx: 0.0,
+            vy: 0.0,
+            dir,
+            speed: 25.0,
+            state: PState::Walk,
+            timer: 1000.0,
+            phase: 0.0,
+            on: Some(on),
+            on_x0: if on == WIN { 400.0 } else { 0.0 },
+            scarf: SCARVES[0],
+            chute: None,
+            building: None,
         }
     }
 
     #[test]
     fn plow_clears_the_taskbar_and_pushes_the_snow_off_the_end() {
-        let mut v = Visitors::new();
-        v.penguins_on = false;
+        let mut v = quiet();
         let mut ps = piles();
+        ps.truncate(1);
         let before = ps[0].amount();
         let (mut puffs, mut rng) = (Vec::new(), Rng::new(1));
         v.summon_plow();
-        run(&mut v, &mut ps, &mut puffs, &mut rng, 1.0);
+        run(&mut v, &mut ps, &mut puffs, &mut rng, 16.0);
         assert_eq!(v.plows.len(), 1);
-        // Halfway: behind the plow is bare, ahead of it a tall bank.
-        run(&mut v, &mut ps, &mut puffs, &mut rng, 15.0);
-        let plow_x = v.plows[0].x;
-        let dir = v.plows[0].dir;
-        let behind = ps[0].cell_at(plow_x - dir * 80.0).unwrap();
+        let (x, dir) = (v.plows[0].x, v.plows[0].dir);
+        let behind = ps[0].cell_at(x - dir * 60.0).unwrap();
         assert!(ps[0].h[behind] < 0.5, "cleared behind ({})", ps[0].h[behind]);
-        let bank = ps[0].h.iter().cloned().fold(0.0, f32::max);
-        assert!(bank > 16.0, "a bank builds up ahead of the blade ({bank})");
-        // All the way across: the taskbar is (nearly) bare, the plow has left.
         run(&mut v, &mut ps, &mut puffs, &mut rng, 30.0);
         assert!(v.plows.is_empty(), "the plow drives off");
         assert!(ps[0].amount() < before * 0.1, "{} of {before} left", ps[0].amount());
-        assert!(ps[1].amount() > 0.0, "windows are left alone");
     }
 
     #[test]
-    fn penguins_walk_on_the_surface_and_fall_off_window_edges_onto_the_taskbar() {
-        let mut v = Visitors::new();
-        v.plows_on = false;
-        v.penguins_on = false;
+    fn a_penguin_keeps_its_heading_and_hops_down_from_a_window() {
+        let mut v = quiet();
         let mut ps = piles();
         let (mut puffs, mut rng) = (Vec::new(), Rng::new(4));
-        // Put a penguin on the window, walking right towards its edge.
-        v.penguins.push(Penguin {
-            x: 850.0,
-            y: 292.0,
-            vx: 0.0,
-            vy: 0.0,
-            dir: 1.0,
-            speed: 25.0,
-            state: PState::Walk,
-            timer: 100.0,
-            life: 100.0,
-            phase: 0.0,
-            on: Some(1),
-            scarf: SCARVES[0],
-            leaving: false,
-        });
-        let mut saw_fall = false;
-        for _ in 0..60 * 6 {
-            v.step(1.0 / 60.0, &mut ps, &mut puffs, &mut rng, 1.0, 1600.0, 900.0);
-            let p = &v.penguins[0];
-            if p.state == PState::Walk && p.on == Some(1) {
-                let top = surface_at(&ps[1], p.x);
-                assert!((p.y - top).abs() < 0.01, "feet on the snow");
+        v.penguins.push(walker(WIN, 820.0, 292.0, 1.0));
+        let mut last_x = 820.0;
+        let mut saw_air = false;
+        for _ in 0..60 * 60 {
+            tick(&mut v, &mut ps, &mut puffs, &mut rng);
+            let Some(p) = v.penguins.first() else { break };
+            assert!(p.dir > 0.0, "never turns around");
+            assert!(p.x >= last_x - 0.01, "always heads right");
+            last_x = p.x;
+            saw_air |= p.state == PState::Air;
+            if p.state == PState::Walk && p.on == Some(WIN) {
+                let pile = ps.iter().find(|q| q.id == WIN).unwrap();
+                assert!((p.y - surface_at(pile, p.x)).abs() < 0.01, "feet on the snow");
             }
-            saw_fall |= p.state == PState::Fall;
         }
-        assert!(saw_fall, "walked off the window edge");
-        assert_eq!(v.penguins[0].on, Some(100), "landed on the taskbar");
-        // It left footprints on the window.
-        assert!(ps[1].h.iter().any(|&h| h < 7.5));
+        assert!(saw_air, "hopped down off the window's edge");
+        assert!(v.penguins.is_empty(), "walked off the right of the screen");
+        assert!(ps[1].h.iter().any(|&h| h < 7.5), "left footprints");
     }
 
     #[test]
-    fn penguins_turn_back_at_a_covering_window_and_eventually_leave() {
-        let mut v = Visitors::new();
-        v.plows_on = false;
-        v.penguins_on = false;
+    fn closing_a_window_sends_its_visitors_down_by_parachute() {
+        let mut v = quiet();
         let mut ps = piles();
-        ps[1].visible = vec![(400.0, 650.0)];
         let (mut puffs, mut rng) = (Vec::new(), Rng::new(5));
-        v.penguins.push(Penguin {
-            x: 600.0,
-            y: 292.0,
-            vx: 0.0,
-            vy: 0.0,
+        v.penguins.push(walker(WIN, 600.0, 292.0, 1.0));
+        v.plows.push(Plow {
+            x: 500.0,
+            y: 300.0,
             dir: 1.0,
-            speed: 25.0,
-            state: PState::Walk,
-            timer: 100.0,
-            life: 100.0,
-            phase: 0.0,
-            on: Some(1),
-            scarf: SCARVES[1],
-            leaving: false,
+            pile: Some(WIN),
+            pile_x0: 400.0,
+            front: 500.0,
+            wheel: 0.0,
+            smoke_t: 0.0,
+            state: PlowState::Drive,
+            chute: None,
+            on_window: true,
+            done: false,
         });
-        for _ in 0..60 * 4 {
-            v.step(1.0 / 60.0, &mut ps, &mut puffs, &mut rng, 1.0, 1600.0, 900.0);
-            assert!(v.penguins[0].x < 650.0, "never walks into the covered part");
+        v.snowmen.push(Snowman { id: 9, pile: WIN, pile_x0: 400.0, x: 700.0, y: 292.0, progress: 1.0, face: 1.0, owed: 0.0 });
+        run(&mut v, &mut ps, &mut puffs, &mut rng, 0.5);
+        // The window closes.
+        ps.truncate(1);
+        tick(&mut v, &mut ps, &mut puffs, &mut rng);
+        assert_eq!(v.penguins[0].state, PState::Chute);
+        assert_eq!(v.plows[0].state, PlowState::Chute);
+        assert!(v.snowmen.is_empty() && !puffs.is_empty(), "the snowman falls apart");
+        // They drift down, swaying, without landing on the taskbar, and leave.
+        let mut xs = Vec::new();
+        let mut out = Vec::new();
+        for _ in 0..60 * 30 {
+            tick(&mut v, &mut ps, &mut puffs, &mut rng);
+            if let Some(p) = v.penguins.first() {
+                assert_eq!(p.state, PState::Chute);
+                xs.push(p.x);
+            }
+            out.clear();
+            v.sprites(&ps, 1.0, &mut out);
         }
-        assert!(v.penguins[0].dir < 0.0, "turned around");
-        // A penguin on the taskbar leaves after a while.
-        let mut w = Visitors::new();
-        w.plows_on = false;
-        w.penguins_on = false;
-        w.summon_penguin();
+        assert!(v.penguins.is_empty() && v.plows.is_empty(), "gone past the bottom");
+        let (mn, mx) = xs.iter().fold((f32::MAX, f32::MIN), |(a, b), &x| (a.min(x), b.max(x)));
+        assert!(mx - mn > 5.0, "swayed from side to side");
+    }
+
+    #[test]
+    fn window_visitors_arrive_by_parachute_and_land() {
+        let mut v = quiet();
+        let mut ps = piles();
+        ps[0].h.iter_mut().for_each(|h| *h = 0.0); // nothing for a taskbar plow to do
+        let (mut puffs, mut rng) = (Vec::new(), Rng::new(7));
+        assert!(v.spawn_plow(&ps, &mut rng, 1.0, 1600.0, false), "the snowy window gets a plow");
+        assert_eq!(v.plows[0].state, PlowState::Chute);
+        run(&mut v, &mut ps, &mut puffs, &mut rng, 20.0);
+        // It landed, drove across clearing the window, and left by parachute.
+        assert!(ps[1].amount() < 500.0 * 8.0 * 0.4, "window plowed ({})", ps[1].amount());
+    }
+
+    #[test]
+    fn penguins_hop_over_an_oncoming_plow_and_a_plow_waits_behind_one() {
+        let mut v = quiet();
         let mut ps = piles();
         ps.truncate(1);
-        run(&mut w, &mut ps, &mut puffs, &mut rng, 1.0);
-        assert_eq!(w.penguins.len(), 1);
-        run(&mut w, &mut ps, &mut puffs, &mut rng, 240.0);
-        assert!(w.penguins.is_empty(), "wandered off again");
+        let (mut puffs, mut rng) = (Vec::new(), Rng::new(8));
+        let plow = |x: f32, dir: f32| Plow {
+            x,
+            y: 860.0,
+            dir,
+            pile: Some(FLOOR),
+            pile_x0: 0.0,
+            front: x + dir * blade_offset(1.0),
+            wheel: 0.0,
+            smoke_t: 0.0,
+            state: PlowState::Drive,
+            chute: None,
+            on_window: false,
+            done: false,
+        };
+        v.penguins.push(walker(FLOOR, 800.0, 852.0, -1.0));
+        v.plows.push(plow(600.0, 1.0));
+        let mut hopped = false;
+        for _ in 0..60 * 8 {
+            tick(&mut v, &mut ps, &mut puffs, &mut rng);
+            hopped |= v.penguins[0].state == PState::Air;
+        }
+        assert!(hopped, "hopped over the plow");
+        assert!(v.penguins[0].x < v.plows[0].x && v.penguins[0].dir < 0.0, "landed behind it and carried on the same way");
+        // Same direction: the plow slows behind the penguin instead of running it over.
+        let mut w = quiet();
+        w.penguins.push(walker(FLOOR, 700.0, 852.0, 1.0));
+        w.plows.push(plow(600.0, 1.0));
+        for _ in 0..60 * 10 {
+            tick(&mut w, &mut ps, &mut puffs, &mut rng);
+            let gap = w.penguins[0].x - (w.plows[0].x + blade_offset(1.0));
+            assert!(gap > 0.0, "never drives into the penguin ({gap})");
+        }
+    }
+
+    #[test]
+    fn penguins_build_snowmen_out_of_the_snow_and_plows_knock_them_down() {
+        let mut v = quiet();
+        let mut ps = piles();
+        ps.truncate(1);
+        let (mut puffs, mut rng) = (Vec::new(), Rng::new(9));
+        v.penguins.push(walker(FLOOR, 300.0, 852.0, 1.0));
+        let before = ps[0].amount();
+        let mut built = false;
+        for _ in 0..60 * 120 {
+            tick(&mut v, &mut ps, &mut puffs, &mut rng);
+            if v.snowmen.iter().any(|s| s.progress >= 1.0) {
+                built = true;
+                break;
+            }
+        }
+        assert!(built, "a snowman was built in deep snow");
+        assert!(ps[0].amount() < before - 200.0, "made of snow from the pile");
+        let mut out = Vec::new();
+        v.sprites(&ps, 1.0, &mut out);
+        assert!(out.iter().any(|s| s.id == sprite::HAT) && out.iter().any(|s| s.id == sprite::CARROT));
+        // A plow comes along and knocks it down.
+        v.penguins.clear();
+        let sx = v.snowmen[0].x;
+        v.plows.push(Plow {
+            x: sx - 150.0,
+            y: 860.0,
+            dir: 1.0,
+            pile: Some(FLOOR),
+            pile_x0: 0.0,
+            front: sx - 150.0 + blade_offset(1.0),
+            wheel: 0.0,
+            smoke_t: 0.0,
+            state: PlowState::Drive,
+            chute: None,
+            on_window: false,
+            done: false,
+        });
+        run(&mut v, &mut ps, &mut puffs, &mut rng, 5.0);
+        assert!(v.snowmen.is_empty(), "the plow knocked it over");
+    }
+
+    #[test]
+    fn visitors_ride_along_with_a_moved_window() {
+        let mut v = quiet();
+        let mut ps = piles();
+        let (mut puffs, mut rng) = (Vec::new(), Rng::new(10));
+        let mut pg = walker(WIN, 600.0, 292.0, 1.0);
+        pg.state = PState::Idle;
+        pg.timer = 100.0;
+        v.penguins.push(pg);
+        tick(&mut v, &mut ps, &mut puffs, &mut rng);
+        // Drag the window 100 px right and 50 px down.
+        let moved = Ledge { id: WIN, x0: 500.0, x1: 1000.0, y: 350.0, visible: vec![(500.0, 1000.0)], max_h: 12.0 };
+        ps[1] = Pile::new(&moved, 3.0);
+        tick(&mut v, &mut ps, &mut puffs, &mut rng);
+        assert!((v.penguins[0].x - 700.0).abs() < 1.0 && (v.penguins[0].y - 350.0).abs() < 1.0);
     }
 
     #[test]

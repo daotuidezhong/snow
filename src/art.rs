@@ -45,11 +45,13 @@ pub mod sprite {
     pub const ARM: u16 = 41;
     /// Striped parachute canopy with its lines meeting at the bottom centre.
     pub const PARACHUTE: u16 = 42;
+    /// A penguin flipper, pivoting at the top of its cell.
+    pub const FLIPPER: u16 = 43;
 }
 
 /// Cells that are intentionally left empty.
 #[cfg(test)]
-pub const UNUSED: [u16; 5] = [43, 44, 45, 46, 47];
+pub const UNUSED: [u16; 4] = [44, 45, 46, 47];
 
 /// For each sprite: the fraction of the cell's half-width that the visible
 /// "body" fills. Quads are sized so the body matches the flake radius.
@@ -447,10 +449,10 @@ fn penguin(c: &mut Canvas, step: usize) {
     let ink = [0.08, 0.1, 0.15];
     let white = [0.97, 0.97, 0.96];
     let orange = [0.98, 0.58, 0.12];
-    let (fa, fb, flip) = match step {
-        0 => ((52.0, 116.0), (72.0, 116.0), -0.25),
-        1 => ((42.0, 114.0), (80.0, 116.5), -0.55),
-        _ => ((60.0, 116.5), (66.0, 113.0), 0.05),
+    let (fa, fb) = match step {
+        0 => ((52.0, 116.0), (72.0, 116.0)),
+        1 => ((42.0, 114.0), (80.0, 116.5)),
+        _ => ((60.0, 116.5), (66.0, 113.0)),
     };
     // Feet first, so the body sits on them.
     fill(c, orange, ellipse(fa.0, fa.1, 12.0, 5.0, 0.0));
@@ -466,8 +468,27 @@ fn penguin(c: &mut Canvas, step: usize) {
     fill(c, white, ellipse(81.2, 33.6, 1.2, 1.2, 0.0));
     // Beak.
     fill(c, orange, poly(&[(86.0, 39.0), (104.0, 43.0), (86.0, 47.0)]));
-    // Flipper on the near side.
-    fill(c, [0.13, 0.15, 0.21], ellipse(54.0, 76.0, 9.0, 25.0, flip));
+    // The flippers are separate sprites (see `flipper`), so they can move.
+}
+
+/// One flipper, hanging straight down from its shoulder joint at cell (64, 14):
+/// a flat paddle, widest a third of the way down, with a rounded tip at y = 112.
+/// Dark on top with a paler trailing edge, as on real penguin flippers.
+fn flipper(c: &mut Canvas) {
+    let shape = |x: f32, y: f32| {
+        let t = (y - 14.0) / 98.0;
+        if !(0.0..=1.0).contains(&t) {
+            return false;
+        }
+        // Rounded at the shoulder, widest at a third, tapering to a round tip.
+        let w = if t < 0.33 { 0.55 + 0.45 * (t / 0.33).sqrt() } else { 1.0 - 0.72 * ((t - 0.33) / 0.67).powf(1.4) };
+        let half = 24.0 * w;
+        // Swept back slightly: the leading edge is straighter than the trailing one.
+        let centre = 64.0 + 5.0 * t;
+        (x - centre).abs() <= half && (t < 0.92 || (x - centre).powi(2) + ((t - 0.92) * 98.0).powi(2) * 2.5 <= half * half)
+    };
+    fill_shade(c, |x, y| mix([0.22, 0.25, 0.33], [0.06, 0.07, 0.11], (x - 44.0) / 40.0 + (y - 14.0) / 300.0), shape);
+    fill(c, [0.5, 0.53, 0.62], |x, y| shape(x, y) && !shape(x - 4.0, y));
 }
 
 /// The scarf alone, in white (tinted per penguin when drawn).
@@ -661,7 +682,8 @@ pub fn atlas_bgra() -> Vec<u8> {
             sprite::HAT => hat(&mut c),
             sprite::ARM => arm(&mut c),
             sprite::PARACHUTE => parachute(&mut c),
-            43..=47 => {}
+            sprite::FLIPPER => flipper(&mut c),
+            44..=47 => {}
             _ => {
                 let count = 3 + (rng.f() * 4.0) as usize;
                 blobs(&mut c, &mut rng, body_fraction(id), count, 0.7);

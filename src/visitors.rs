@@ -276,11 +276,17 @@ impl Visitors {
         out
     }
 
-    fn spawn_penguin(&mut self, piles: &[Pile], rng: &mut Rng, s: f32, width: f32) -> bool {
+    /// Rowing with its flippers: while the slide has time left and it has slowed.
+    fn paddling(pg: &Penguin, s: f32) -> bool {
+        pg.timer > 1.0 && pg.vx.abs() < 65.0 * s
+    }
+
+    fn spawn_penguin(&mut self, piles: &[Pile], rng: &mut Rng, s: f32, width: f32, summoned: bool) -> bool {
         let floor = floor_index(piles, width);
         let spots = Self::window_spots(piles, floor, 140.0 * s);
         let dir = if rng.f() < 0.5 { 1.0 } else { -1.0 };
-        let use_window = !spots.is_empty() && (floor.is_none() || rng.f() < 0.4);
+        // Open windows are the fun place to be: most visitors go there when they can.
+        let use_window = !spots.is_empty() && (floor.is_none() || rng.f() < if summoned { 0.8 } else { 0.65 });
         let quad = penguin_quad(s);
         let mut pg = Penguin {
             x: 0.0,
@@ -330,7 +336,7 @@ impl Visitors {
         let spots: Vec<(usize, f32, f32)> =
             Self::window_spots(piles, floor, 220.0 * s).into_iter().filter(|&(i, _, _)| worth(&piles[i])).collect();
         let floor_ok = floor.is_some_and(|i| worth(&piles[i]));
-        let use_window = !spots.is_empty() && (!floor_ok || rng.f() < 0.3);
+        let use_window = !spots.is_empty() && (!floor_ok || rng.f() < if force { 0.8 } else { 0.5 });
         if use_window {
             let (i, a, b) = pick(rng, &spots);
             let land = if dir > 0.0 { a + half } else { b - half };
@@ -379,8 +385,9 @@ impl Visitors {
 
         // Arrivals.
         self.next_penguin -= dt;
-        if self.want_penguin || (self.penguins_on && self.next_penguin <= 0.0 && self.penguins.len() < 3) {
-            if self.spawn_penguin(piles, rng, s, width) {
+        if self.want_penguin || (self.penguins_on && self.next_penguin <= 0.0 && self.penguins.len() < 4) {
+            let summoned = self.want_penguin;
+            if self.spawn_penguin(piles, rng, s, width, summoned) {
                 self.want_penguin = false;
             }
             self.next_penguin = rng.range(35.0, 80.0);
@@ -720,8 +727,9 @@ impl Visitors {
                         let depth = p.cell_at(pg.x).map(|c| p.h[c]).unwrap_or(0.0);
                         if depth > 3.0 * s && rng.f() < 0.35 {
                             pg.state = PState::Slide;
-                            pg.vx = pg.dir * 75.0 * s;
-                            pg.timer = 4.0;
+                            pg.vx = pg.dir * 70.0 * s;
+                            pg.timer = rng.range(3.0, 6.0);
+                            pg.phase = 0.0;
                         } else {
                             pg.state = PState::Idle;
                             pg.timer = rng.range(1.0, 3.0);
@@ -746,8 +754,9 @@ impl Visitors {
                             pg.timer = rng.range(2.0, 4.0);
                         } else {
                             pg.state = PState::Slide;
-                            pg.vx = pg.dir * 80.0 * s;
-                            pg.timer = 4.0;
+                            pg.vx = pg.dir * 70.0 * s;
+                            pg.timer = rng.range(3.0, 6.0);
+                            pg.phase = 0.0;
                         }
                     }
                 }
@@ -764,24 +773,31 @@ impl Visitors {
                 PState::Slide => {
                     let i = pile_i.unwrap();
                     let p = &mut piles[i];
-                    pg.vx *= (-0.6 * dt).exp();
+                    // Tobogganing: glides on its belly, losing speed to friction, and
+                    // when it slows it rows with its flippers to keep going.
+                    let before = pg.phase.sin();
+                    pg.phase += dt * 5.5;
+                    pg.vx *= (-0.55 * dt).exp();
+                    if Self::paddling(pg, s) && before < 0.0 && pg.phase.sin() >= 0.0 {
+                        pg.vx += pg.dir * 24.0 * s;
+                    }
                     let nx = pg.x + pg.vx * dt;
                     if nx < p.x0 || nx >= p.x1 || !p.is_visible(nx) {
                         pg.state = PState::Walk;
                         pg.timer = rng.range(4.0, 9.0);
                     } else {
+                        // Glides over the snow without digging into it.
                         pg.x = nx;
-                        // The belly carves a shallow trough.
-                        p.press(pg.x, 6.0 * s, 0.93);
                         pg.y = surface_at(p, nx);
-                        if rng.f() < dt * 12.0 {
-                            let v = (-pg.vx * 0.2, -rng.range(20.0, 60.0) * s);
-                            puffs.push(powder(rng, pg.x - pg.dir * 6.0 * s, pg.y - 1.0 * s, v, s));
+                        if rng.f() < dt * pg.vx.abs() / s * 0.25 {
+                            let v = (-pg.vx * rng.range(0.1, 0.3), -rng.range(15.0, 50.0) * s);
+                            puffs.push(powder(rng, pg.x - pg.dir * 7.0 * s, pg.y - 0.5 * s, v, s));
                         }
                     }
-                    if pg.vx.abs() < 15.0 * s || pg.timer <= 0.0 {
-                        pg.state = PState::Walk;
-                        pg.timer = rng.range(4.0, 9.0);
+                    if pg.state == PState::Slide && pg.timer <= 0.0 && pg.vx.abs() < 25.0 * s {
+                        // Gets back up on its feet.
+                        pg.state = PState::Idle;
+                        pg.timer = rng.range(0.6, 1.2);
                     }
                 }
                 PState::Air => {
@@ -875,7 +891,7 @@ impl Visitors {
         }
         for pg in &self.penguins {
             let mut v = Vec::new();
-            penguin_sprites(pg, s, &mut v);
+            penguin_sprites(pg, s, self.time, &mut v);
             match (pg.state, pg.chute) {
                 (PState::Chute, Some(c)) => hang(&c, pg.x, pg.y, PENGUIN_H * s, &mut v, out),
                 _ if shown(pg.on, pg.x) => out.extend(v),
@@ -936,7 +952,57 @@ fn plow_sprites(plow: &Plow, time: f32, s: f32, out: &mut Vec<Sprite>) {
     }
 }
 
-fn penguin_sprites(pg: &Penguin, s: f32, out: &mut Vec<Sprite>) {
+/// Flipper angles (near, far) relative to the body, in radians: 0 hangs down
+/// along the body, negative swings forward and up, positive back.
+fn flipper_angles(pg: &Penguin, s: f32, time: f32) -> (f32, f32) {
+    let seed = (pg.speed * 13.7).fract() * 10.0;
+    match pg.state {
+        // Swinging with each step, opposite to each other.
+        PState::Walk => {
+            let sn = pg.phase.sin();
+            (0.3 + 0.3 * sn, 0.3 - 0.3 * sn)
+        }
+        // Standing: arms slightly out, and now and then a happy flap.
+        PState::Idle => {
+            if ((time * 0.45 + seed).fract()) < 0.12 {
+                let f = (time * 15.0).sin().abs();
+                (0.2 - 1.0 * f, 0.2 - 0.9 * f)
+            } else {
+                (0.18, 0.12)
+            }
+        }
+        // Patting the snowman into shape, flippers taking turns, reaching higher
+        // as it grows; then slowly placing the eyes, nose and hat.
+        PState::Build => {
+            let prog = (1.0 - pg.timer / 7.0).clamp(0.0, 1.0);
+            if prog < 0.8 {
+                let reach = -0.6 - 1.3 * (prog / 0.8);
+                (reach + 0.45 * pg.phase.sin(), reach + 0.45 * (pg.phase + std::f32::consts::PI).sin())
+            } else {
+                (-2.0 + 0.5 * (pg.phase * 0.35).sin(), -0.4)
+            }
+        }
+        // Belly down: flippers trail back along the body, fluttering for balance,
+        // or rowing when it slows.
+        PState::Slide => {
+            if Visitors::paddling(pg, s) {
+                let stroke = pg.phase.sin().max(0.0);
+                (0.15 - 1.2 * stroke, 0.15 - 1.1 * stroke)
+            } else {
+                (0.12 + 0.12 * (time * 9.0).sin(), 0.1 + 0.12 * (time * 9.0 + 1.3).sin())
+            }
+        }
+        // In the air: flapping hard.
+        PState::Air => {
+            let f = (time * 30.0).sin();
+            (-1.2 + 0.8 * f, -1.1 + 0.8 * f)
+        }
+        // Holding on to the parachute lines.
+        PState::Chute => (-2.75 + 0.12 * (time * 3.0).sin(), -2.55 + 0.12 * (time * 3.0 + 1.0).sin()),
+    }
+}
+
+fn penguin_sprites(pg: &Penguin, s: f32, time: f32, out: &mut Vec<Sprite>) {
     let quad = penguin_quad(s);
     let foot = (121.0 - 64.0) / 128.0 * quad;
     let (pose, angle, bob) = match pg.state {
@@ -945,13 +1011,13 @@ fn penguin_sprites(pg: &Penguin, s: f32, out: &mut Vec<Sprite>) {
             let pose = if sn > 0.35 { 1 } else if sn < -0.35 { 2 } else { 0 };
             (pose, 0.12 * sn, -1.1 * s * sn.abs())
         }
-        // Patting the snowman into shape: a quick shuffle and bounce.
+        // Leaning in to work on the snowman, shuffling its feet.
         PState::Build => {
             let sn = pg.phase.sin();
-            (if sn > 0.0 { 1 } else { 0 }, pg.dir * 0.1 * sn, -1.5 * s * sn.abs())
+            (if sn > 0.0 { 1 } else { 0 }, pg.dir * (0.16 + 0.05 * sn), -0.8 * s * sn.abs())
         }
-        // Belly down, head first.
-        PState::Slide => (0, pg.dir * 1.45, 0.0),
+        // Belly down, head first, rocking gently as it glides.
+        PState::Slide => (0, pg.dir * (1.45 + 0.04 * (time * 7.0).sin()), 0.0),
         PState::Air => (1, pg.dir * 0.3, 0.0),
         PState::Chute => (0, 0.0, 0.0),
         PState::Idle => (0, 0.0, 0.0),
@@ -959,8 +1025,26 @@ fn penguin_sprites(pg: &Penguin, s: f32, out: &mut Vec<Sprite>) {
     // Rotate about the feet, so the body tips over its feet.
     let (sa, ca) = angle.sin_cos();
     let (cx, cy) = if pg.state == PState::Slide { (pg.x, pg.y - 0.25 * quad) } else { (pg.x + sa * foot, pg.y - ca * foot + bob) };
+    let rot = |a: f32, dx: f32, dy: f32| {
+        let (sn, cs) = a.sin_cos();
+        (dx * cs - dy * sn, dx * sn + dy * cs)
+    };
+    // Flipper sprite: 98 of its 128 px long, pivoting 50 px above its centre.
+    let flen = 46.0 / 128.0 * quad;
+    let fq = flen * 128.0 / 98.0;
+    let pivot = (64.0 - 14.0) / 128.0 * fq;
+    let (near, far) = flipper_angles(pg, s, time);
+    let flipper = |shoulder_cx: f32, shoulder_cy: f32, local: f32, tint: [f32; 3]| {
+        let (ox, oy) = rot(angle, pg.dir * (shoulder_cx - 64.0) / 128.0 * quad, (shoulder_cy - 64.0) / 128.0 * quad);
+        let a = angle + pg.dir * local;
+        let (dx, dy) = rot(a, 0.0, pivot);
+        Sprite { id: sprite::FLIPPER, x: cx + ox + dx, y: cy + oy + dy, half: fq / 2.0, angle: a, sx: pg.dir, alpha: 1.0, tint }
+    };
+    // Far flipper behind the body (in shade), then body, scarf, near flipper.
+    out.push(flipper(52.0, 57.0, far, [0.62, 0.62, 0.66]));
     out.push(Sprite { id: sprite::PENGUIN[pose], x: cx, y: cy, half: quad / 2.0, angle, sx: pg.dir, alpha: 1.0, tint: WHITE });
     out.push(Sprite { id: sprite::SCARF, x: cx, y: cy, half: quad / 2.0, angle, sx: pg.dir, alpha: 1.0, tint: pg.scarf });
+    out.push(flipper(46.0, 60.0, near, WHITE));
 }
 
 fn snowman_sprites(sm: &Snowman, s: f32, out: &mut Vec<Sprite>) {
@@ -1306,6 +1390,61 @@ mod tests {
     }
 
     #[test]
+    fn sliding_glides_over_the_snow_and_rows_with_its_flippers() {
+        let mut v = quiet();
+        let mut ps = piles();
+        ps.truncate(1);
+        let (mut puffs, mut rng) = (Vec::new(), Rng::new(11));
+        let mut pg = walker(FLOOR, 300.0, 852.0, 1.0);
+        pg.state = PState::Slide;
+        pg.vx = 70.0;
+        pg.timer = 5.0;
+        v.penguins.push(pg);
+        // Let the pile settle first (its rounded ends shed their excess).
+        for _ in 0..600 {
+            ps[0].relax();
+        }
+        let before = ps[0].amount();
+        let mut rowed = false;
+        let mut min_angle = f32::MAX;
+        for _ in 0..60 * 4 {
+            let speed = v.penguins[0].vx;
+            tick(&mut v, &mut ps, &mut puffs, &mut rng);
+            if v.penguins[0].state != PState::Slide {
+                break;
+            }
+            rowed |= v.penguins[0].vx > speed + 1.0;
+            let (near, _) = flipper_angles(&v.penguins[0], 1.0, v.time);
+            min_angle = min_angle.min(near);
+        }
+        assert!(rowed, "pushed itself along with its flippers");
+        assert!(min_angle < -0.5, "flippers swing through a stroke ({min_angle})");
+        // (A trough would remove thousands; the ends still shed a trickle.)
+        assert!((ps[0].amount() - before).abs() < before * 0.005, "the snow is left as it was ({} vs {before})", ps[0].amount());
+    }
+
+    #[test]
+    fn flippers_follow_the_snowman_work() {
+        let mut pg = walker(FLOOR, 300.0, 852.0, 1.0);
+        pg.state = PState::Build;
+        let mut ranges = Vec::new();
+        for timer in [6.5, 3.5, 1.0] {
+            pg.timer = timer;
+            let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+            for k in 0..60 {
+                pg.phase = k as f32 * 0.2;
+                let (near, far) = flipper_angles(&pg, 1.0, 0.0);
+                lo = lo.min(near.min(far));
+                hi = hi.max(near.max(far));
+            }
+            ranges.push((lo, hi));
+        }
+        // Patting: both flippers move a good deal, and reach higher as it grows.
+        assert!(ranges[0].1 - ranges[0].0 > 0.6, "{ranges:?}");
+        assert!(ranges[1].0 < ranges[0].0, "reaches higher for the upper balls: {ranges:?}");
+    }
+
+    #[test]
     fn nothing_breaks_without_any_surfaces() {
         let mut v = Visitors::new();
         v.summon_plow();
@@ -1316,5 +1455,62 @@ mod tests {
         assert!(v.plows.is_empty() && v.penguins.is_empty());
         let mut out = Vec::new();
         v.sprites(&none, 1.0, &mut out);
+    }
+}
+
+#[cfg(test)]
+mod pose_dump {
+    use super::*;
+
+    /// `SNOW_POSES_OUT=/path cargo test pose_dump -- --ignored` writes sprites of
+    /// penguins in each activity (several moments each) for visual inspection.
+    #[test]
+    #[ignore]
+    fn pose_dump() {
+        let mut out = String::new();
+        let mut row = |label: &str, y: f32, frames: Vec<Penguin>, time: f32| {
+            out += &format!("# {label}\n");
+            for (k, pg) in frames.iter().enumerate() {
+                let mut v = Vec::new();
+                let mut pg2 = Penguin { x: 60.0 + k as f32 * 70.0, y, ..*pg };
+                pg2.chute = None;
+                penguin_sprites(&pg2, 3.0, time + k as f32 * 0.07, &mut v);
+                for q in v {
+                    out += &format!("V {} {} {} {} {} {} {} {} {} {}\n", q.id, q.x, q.y, q.half, q.angle, q.sx, q.alpha, q.tint[0], q.tint[1], q.tint[2]);
+                }
+            }
+        };
+        let base = Penguin {
+            x: 0.0,
+            y: 0.0,
+            vx: 0.0,
+            vy: 0.0,
+            dir: 1.0,
+            speed: 22.0,
+            state: PState::Walk,
+            timer: 5.0,
+            phase: 0.0,
+            on: None,
+            on_x0: 0.0,
+            scarf: SCARVES[0],
+            chute: None,
+            building: None,
+        };
+        let walk: Vec<Penguin> = (0..8).map(|k| Penguin { phase: k as f32 * 0.8, ..base }).collect();
+        let build: Vec<Penguin> = (0..8).map(|k| Penguin { state: PState::Build, phase: k as f32 * 0.8, timer: 7.0 - k as f32 * 0.85, ..base }).collect();
+        let slide: Vec<Penguin> = (0..8).map(|k| Penguin { state: PState::Slide, phase: k as f32 * 0.8, vx: 30.0, timer: 3.0, ..base }).collect();
+        let other: Vec<Penguin> = vec![
+            Penguin { state: PState::Air, ..base },
+            Penguin { state: PState::Air, ..base },
+            Penguin { state: PState::Chute, ..base },
+            Penguin { state: PState::Idle, ..base },
+            Penguin { state: PState::Walk, dir: -1.0, phase: 1.2, ..base },
+            Penguin { state: PState::Build, dir: -1.0, phase: 1.0, timer: 5.0, ..base },
+        ];
+        row("walk", 120.0, walk, 0.0);
+        row("build", 240.0, build, 0.0);
+        row("slide", 330.0, slide, 0.0);
+        row("air chute idle left", 460.0, other, 0.0);
+        std::fs::write(std::env::var("SNOW_POSES_OUT").unwrap(), out).unwrap();
     }
 }
